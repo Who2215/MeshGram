@@ -150,16 +150,18 @@ final class FriendInviteCodecTests: XCTestCase {
         let owner = LocalIdentity(nodeId: local)
         XCTAssertThrowsError(try parse(make(owner)))
         let original = LocalIdentity(), rotated = LocalIdentity(nodeId: original.nodeId)
-        let pins = try ContactBook(contacts: [pin(original)]), before = try pins.encoded()
+        let pins = try ContactBook(contacts: [pin(original)]), before = pins.contacts
         XCTAssertNoThrow(try parse(make(original), pins: pins))
         XCTAssertThrowsError(try parse(make(rotated), pins: pins))
-        XCTAssertEqual(try pins.encoded(), before)
+        XCTAssertEqual(pins.contacts, before)
+        XCTAssertEqual(try ContactBook(encoded: pins.encoded()).contacts, before)
     }
     func testUnknownSignedPeerDoesNotBecomeTrusted() throws {
-        let pins = ContactBook(), original = try pins.encoded()
+        let pins = ContactBook(), original = pins.contacts
         let packet = try parse(make(), pins: pins)
         XCTAssertEqual(pins.match(nodeId: packet.originNodeId, fingerprint: packet.fingerprint), .unconfirmed)
-        XCTAssertEqual(try pins.encoded(), original)
+        XCTAssertEqual(pins.contacts, original)
+        XCTAssertEqual(try ContactBook(encoded: pins.encoded()).contacts, original)
     }
     func testTamperCannotReuseAValidSignature() throws {
         XCTAssertThrowsError(try parse(changed(["alias": "Tampered"], resign: false)))
@@ -175,7 +177,7 @@ final class FriendInviteCodecTests: XCTestCase {
         XCTAssertThrowsError(try parse(changed(["signingPublicKey": Data(repeating: 1, count: 91).base64EncodedString()], resign: false)))
     }
     func testPublicSyntheticInviteForIndependentJceVerification() throws {
-        let publicCode = try make(LocalIdentity(nodeId: "synthetic-interop-owner"), alias: "Public test")
+        let publicCode = try make(LocalIdentity(nodeId: "synthetic-interop-owner"), alias: "Public test \u{042F}")
         XCTAssertEqual(try parse(publicCode).frameId, token)
         // Public synthetic keys/token only; never export private keys or an owner's active invitation.
         print("MESHGRAM_INVITE_INTEROP_V1=" + publicCode)
