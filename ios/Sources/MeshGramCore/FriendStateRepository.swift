@@ -102,6 +102,20 @@ public final class FriendStateRepository {
         try updating { try $0.issuingInvite(token: token, now: now) }
     }
 
+    /// Confirmation covers creating a new invitation and replacing any previous one.
+    public func issueInviteCode(identity: LocalIdentity, alias: String, ownerConfirmed: Bool, now: Int64) throws -> String {
+        guard ownerConfirmed else { throw ConsentError.unauthorized }
+        lock.lock(); defer { lock.unlock() }
+        let current = try checkedCurrent(identity: identity)
+        let next = try current.issuingInvite(now: now)
+        // Signing must not retire the old invitation on failure. Only release the
+        // new code once the encrypted state has been committed and read back.
+        let code = try FriendInviteCodec.make(identity: identity, token: next.inviteToken,
+                                              alias: alias, createdAtMs: now)
+        _ = try saveLocked(next, basedOn: current)
+        return code
+    }
+
     public func revokeInvite() throws -> FriendState.Transition {
         try updating { $0.revokingInvite() }
     }
