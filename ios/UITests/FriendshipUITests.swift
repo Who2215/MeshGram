@@ -143,17 +143,17 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertEqual(expected.fingerprint, sender.publicFingerprint)
         XCTAssertFalse(expected.matchesSavedKeys)
         field.tap()
-        // Let the secure field settle between batches of simulated keystrokes.
+        // The simulator can finish dispatching keys before the secure field reflects them.
         var remaining = code[...]
         while !remaining.isEmpty {
-            let batch = remaining.prefix(96)
+            let batch = remaining.prefix(320)
             field.typeText(String(batch))
             remaining = remaining.dropFirst(batch.count)
-            // Some keyboards expose only a fixed-size mask. The fingerprint is the actual assertion.
-            if let mask = field.value as? String, mask.allSatisfy({ $0 == "•" }) {
-                print("Введено символов: \(code.count - remaining.count), скрыто: \(mask.count)")
-            }
         }
+        let complete = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value MATCHES %@", "•{\(code.count)}"), object: field)
+        XCTAssertEqual(XCTWaiter.wait(for: [complete], timeout: 20), .completed,
+                       "Защищённое поле не завершило ввод приглашения")
         XCTAssertTrue(verify.isEnabled)
         verify.tap()
         let shown = app.staticTexts["preview.fingerprint"]
