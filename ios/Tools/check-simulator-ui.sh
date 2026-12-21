@@ -87,11 +87,12 @@ run_case() (
   else
     export_status=1
   fi
-  # Preserve failed results too; the final report must validate both runs.
+  # Preserve failed results too; the final report must validate every run.
   printf '%s %s\n' "$test_status" "$export_status" > "$case_dir/status.txt"
 )
 
 run_case testRussianInvitationLifecycleOnFreshSimulator
 run_case testRussianSetupCancelAndPersistenceOnFreshSimulator
+run_case testRussianInvitationPreviewOnFreshSimulator
 node "$root/Tools/simulator-report.mjs"
 test -s "$work/artifacts/ui-summary.json"

@@ -164,7 +164,7 @@ test('UI smoke uses only a new CI simulator and exports bounded screenshots, nev
   assert.match(script, /codesign --verify --strict/);
   assert.match(script, /Signature=adhoc/);
   assert.doesNotMatch(script, /CODE_SIGNING_ALLOWED=NO|-allowProvisioningUpdates/);
-  assert.equal(new Set(requiredCases).size, 2);
+  assert.equal(new Set(requiredCases).size, 3);
   assert.deepEqual([...script.matchAll(/^run_case (\w+)/gm)].map(m => m[1]), requiredCases);
   assert.deepEqual([...ui.matchAll(/func (test\w+)\(/g)].map(m => m[1]).sort(), [...requiredCases].sort());
   assert.ok(script.includes('-only-testing:"MeshGramUITests/FriendshipUITests/$method"'));
@@ -208,7 +208,7 @@ test('a successful simulator cannot hide a missing case, failed command or incom
     mkdirSync(join(work, 'artifacts'));
     writeFileSync(join(work, 'selection.json'), '{}');
     for (const [index, method] of requiredCases.entries()) {
-      const problem = index === 1 ? fault : 'none';
+      const problem = index === 2 ? fault : 'none';
       if (problem === 'missing') continue;
       const dir = join(work, method);
       mkdirSync(join(dir, 'raw-attachments'), { recursive: true });
@@ -224,9 +224,9 @@ test('a successful simulator cannot hide a missing case, failed command or incom
     if (fault === 'missing') continue;
     const report = JSON.parse(readFileSync(join(work, 'artifacts/ui-summary.json'), 'utf8'));
     assert.equal(report.passed, fault === 'none', fault);
-    assert.equal(report.uiTestCases, 2);
+    assert.equal(report.uiTestCases, 3);
     assert.equal(report.uiFailures, 0);
     assert.deepEqual(report.cases.map(c => c.method), requiredCases);
-    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, fault === 'lost-image' ? 1 : 2]);
+    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, 2, fault === 'lost-image' ? 1 : 2]);
   }
 });

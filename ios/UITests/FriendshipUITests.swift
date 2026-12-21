@@ -104,6 +104,17 @@ final class FriendshipUITests: XCTestCase {
         attachment.name = "friendship-ready"
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    @MainActor
+    func testRussianInvitationPreviewOnFreshSimulator() throws {
+        let app = launchRussianApp()
+        let node = app.staticTexts["identity.nodeId"], fingerprint = app.staticTexts["identity.fingerprint"]
+        reveal(node, in: app)
+        XCTAssertTrue(node.waitForExistence(timeout: 10))
+        let expectedNode = node.label, expectedFingerprint = fingerprint.label
+        XCTAssertFalse(expectedNode.isEmpty); XCTAssertEqual(expectedFingerprint.count, 64)
+        createList(in: app)
 
         let preview = app.buttons["friendship.preview"]
         reveal(preview, in: app)

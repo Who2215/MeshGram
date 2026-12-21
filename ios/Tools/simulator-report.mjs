@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 export const requiredCases = [
   'testRussianInvitationLifecycleOnFreshSimulator',
   'testRussianSetupCancelAndPersistenceOnFreshSimulator',
+  'testRussianInvitationPreviewOnFreshSimulator',
 ];
 
 export function checkLog(method, log) {
