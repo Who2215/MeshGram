@@ -137,11 +137,31 @@ final class FriendshipUITests: XCTestCase {
         let sender = LocalIdentity()
         let code = try FriendInviteCodec.make(identity: sender, token: UUID().uuidString,
             alias: "Гость", createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+        let expected = try FriendInvitePreview(code, localNodeId: expectedNode,
+            localFingerprint: expectedFingerprint, pins: ContactBook(),
+            now: Int64(Date().timeIntervalSince1970 * 1000))
+        XCTAssertEqual(expected.fingerprint, sender.publicFingerprint)
+        XCTAssertFalse(expected.matchesSavedKeys)
         field.tap()
-        field.typeText(code)
+        // Let the secure field settle between batches of simulated keystrokes.
+        var remaining = code[...]
+        while !remaining.isEmpty {
+            let batch = remaining.prefix(160)
+            field.typeText(String(batch))
+            remaining = remaining.dropFirst(batch.count)
+        }
+        XCTAssertTrue(verify.isEnabled)
         verify.tap()
         let shown = app.staticTexts["preview.fingerprint"]
-        XCTAssertTrue(shown.waitForExistence(timeout: 10))
+        let accepted = shown.waitForExistence(timeout: 10)
+        if !field.exists {
+            let result = XCTAttachment(screenshot: app.screenshot())
+            result.name = "friendship-preview-result"
+            result.lifetime = .keepAlways
+            add(result)
+        }
+        XCTAssertFalse(error.exists, "Подписанный тестовый код отклонён")
+        XCTAssertTrue(accepted)
         XCTAssertEqual(shown.label, sender.publicFingerprint)
         XCTAssertTrue(app.staticTexts["Гость"].exists)
         XCTAssertTrue(app.staticTexts["Ключи не подтверждены. Сверьте отпечаток с отправителем лично."].exists)
