@@ -1,3 +1,4 @@
+import MeshGramCore
 import XCTest
 
 final class FriendshipUITests: XCTestCase {
@@ -16,13 +17,13 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
-    private func returnFromHome(_ app: XCUIApplication) {
+    private func returnFromHome(_ app: XCUIApplication, closing button: String = "invite.close") {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
-                                              object: app.buttons["invite.close"])
+                                              object: app.buttons[button])
         XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed)
         XCTAssertFalse(app.buttons["invite.copy"].exists)
         XCTAssertFalse(app.buttons["invite.issue"].exists)
@@ -131,6 +132,28 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertTrue(verify.exists)
         XCTAssertFalse(verify.isEnabled)
         XCTAssertFalse(error.exists)
+
+        // A separate in-memory sender; exercise the real secure field, not a launch override.
+        let sender = LocalIdentity()
+        let code = try FriendInviteCodec.make(identity: sender, token: UUID().uuidString,
+            alias: "Гость", createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+        field.tap()
+        field.typeText(code)
+        verify.tap()
+        let shown = app.staticTexts["preview.fingerprint"]
+        XCTAssertTrue(shown.waitForExistence(timeout: 10))
+        XCTAssertEqual(shown.label, sender.publicFingerprint)
+        XCTAssertTrue(app.staticTexts["Гость"].exists)
+        XCTAssertTrue(app.staticTexts["Ключи не подтверждены. Сверьте отпечаток с отправителем лично."].exists)
+        XCTAssertFalse(field.exists)
+        returnFromHome(app, closing: "preview.close")
+        XCTAssertFalse(shown.exists)
+        reveal(preview, in: app)
+        preview.tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertFalse(shown.exists)
+        XCTAssertTrue(verify.exists)
+        XCTAssertFalse(verify.isEnabled)
         app.buttons["preview.close"].tap()
         let reload = app.buttons["friendship.reload"]
         reveal(reload, in: app, towardTop: true)
