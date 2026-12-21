@@ -332,13 +332,14 @@ private struct InvitationPreviewForm: View {
 
     private var input: Binding<String> {
         Binding(get: { draft }, set: { value in
+            // A final keyboard update must not overwrite the result or restore the code.
+            guard error == nil, result == nil else { return }
             guard value.utf8.count <= FriendInviteCodec.maximumInputBytes else {
                 draft = ""
                 error = "Код слишком длинный. Вставьте только приглашение."
                 return
             }
             draft = value
-            error = nil
         })
     }
 
@@ -361,7 +362,10 @@ private struct InvitationPreviewForm: View {
                         Text("Срок по коду: до \(expiry.formatted(date: .numeric, time: .shortened))")
                         Text("Без связи с отправителем нельзя узнать, отозван код или уже использован.")
                             .font(.footnote).foregroundStyle(.secondary)
-                        Button("Проверить другой код") { clear() }
+                    }
+                } else if let error {
+                    Section("Проверка не пройдена") {
+                        Text(error).accessibilityIdentifier("preview.error")
                     }
                 } else {
                     Section {
@@ -372,15 +376,15 @@ private struct InvitationPreviewForm: View {
                         Button("Проверить код") { check() }
                             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .accessibilityIdentifier("preview.verify")
-                        if let error {
-                            Text(error).font(.footnote).foregroundStyle(.orange)
-                                .accessibilityIdentifier("preview.error")
-                        }
                     } header: {
                         Text("Полученное приглашение")
                     } footer: {
                         Text("Вставьте приглашение вручную. Проверка выполняется только на этом iPhone и не открывает ссылку.")
                     }
+                }
+                if error != nil || result != nil {
+                    Button("Проверить другой код") { clear() }
+                        .accessibilityIdentifier("preview.retry")
                 }
                 Text("Просмотр не добавляет контакт, не подтверждает ключи и не отправляет заявку.")
                     .font(.footnote).foregroundStyle(.secondary)

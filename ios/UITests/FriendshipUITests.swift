@@ -118,17 +118,17 @@ final class FriendshipUITests: XCTestCase {
         let error = app.staticTexts["preview.error"]
         XCTAssertTrue(error.waitForExistence(timeout: 5))
         XCTAssertEqual(error.label, "Код не прошёл проверку. Уточните код и срок действия у отправителя.")
-        XCTAssertFalse(verify.isEnabled)
+        XCTAssertFalse(field.exists)
+        XCTAssertFalse(verify.exists)
         XCTAssertFalse(app.staticTexts["preview.fingerprint"].exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
         let rejected = XCTAttachment(screenshot: app.screenshot())
         rejected.name = "friendship-preview-rejected"
         rejected.lifetime = .keepAlways
         add(rejected)
-        app.buttons["preview.close"].tap()
-        reveal(preview, in: app)
-        preview.tap()
+        app.buttons["preview.retry"].tap()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(verify.exists)
         XCTAssertFalse(verify.isEnabled)
         XCTAssertFalse(error.exists)
         app.buttons["preview.close"].tap()
