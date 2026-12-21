@@ -371,6 +371,7 @@ private struct InvitationPreviewForm: View {
                     Section {
                         SecureField("Код или ссылка", text: input)
                             .focused($editing)
+                            .keyboardType(.asciiCapable)
                             .autocorrectionDisabled().textInputAutocapitalization(.never)
                             .accessibilityIdentifier("preview.code")
                         Button("Проверить код") { check() }
@@ -415,8 +416,8 @@ private struct InvitationPreviewForm: View {
 
     private func check() {
         guard scenePhase == .active, model.phase == .ready else { clear(); return }
-        editing = false
-        defer { draft = "" }
+        // Read the submitted value before focus changes can update the secure field.
+        defer { draft = ""; editing = false }
         do {
             result = try model.previewInvitation(draft)
             error = nil

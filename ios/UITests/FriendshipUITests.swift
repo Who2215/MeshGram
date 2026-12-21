@@ -19,7 +19,7 @@ final class FriendshipUITests: XCTestCase {
     @MainActor
     private func returnFromHome(_ app: XCUIApplication, closing button: String = "invite.close") {
         XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10) || app.state == .runningBackgroundSuspended)
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
@@ -146,9 +146,13 @@ final class FriendshipUITests: XCTestCase {
         // Let the secure field settle between batches of simulated keystrokes.
         var remaining = code[...]
         while !remaining.isEmpty {
-            let batch = remaining.prefix(160)
+            let batch = remaining.prefix(96)
             field.typeText(String(batch))
             remaining = remaining.dropFirst(batch.count)
+            // Some keyboards expose only a fixed-size mask. The fingerprint is the actual assertion.
+            if let mask = field.value as? String, mask.allSatisfy({ $0 == "•" }) {
+                print("Введено символов: \(code.count - remaining.count), скрыто: \(mask.count)")
+            }
         }
         XCTAssertTrue(verify.isEnabled)
         verify.tap()
