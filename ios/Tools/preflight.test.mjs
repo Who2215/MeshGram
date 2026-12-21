@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createPublicKey, verify, createHash } from 'node:crypto';
+import { checkLog, requiredCases } from './simulator-report.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = path => readFileSync(join(root, path), 'utf8');
@@ -151,7 +152,7 @@ test('UI smoke uses only a new CI simulator and exports bounded screenshots, nev
   assert.match(project, /TEST_TARGET_NAME = MeshGram/);
   assert.match(scheme, /TestableReference skipped="NO"/);
   assert.match(scheme, /MeshGramUITests\.xctest/);
-  for (const text of ['GITHUB_ACTIONS', 'simctl create', 'simctl delete "$device"', 'xcresulttool export attachments', 'uiTestCases']) assert.ok(script.includes(text));
+  for (const text of ['GITHUB_ACTIONS', 'simctl create', 'simctl delete "$device"', 'xcresulttool export attachments', 'simulator-report.mjs']) assert.ok(script.includes(text));
   assert.doesNotMatch(script, /simctl (erase|delete) all|downloadRuntime|devicectl|idevice|\badb\b/);
   assert.ok(script.includes('ARCHS="$MESHGRAM_UI_ARCH" ONLY_ACTIVE_ARCH=YES'));
   assert.ok(script.indexOf('build-for-testing') < script.indexOf('simctl create'));
@@ -163,7 +164,11 @@ test('UI smoke uses only a new CI simulator and exports bounded screenshots, nev
   assert.match(script, /codesign --verify --strict/);
   assert.match(script, /Signature=adhoc/);
   assert.doesNotMatch(script, /CODE_SIGNING_ALLOWED=NO|-allowProvisioningUpdates/);
-  assert.ok(script.includes('executed == 1 and failures == 0 and case_passed'));
+  assert.equal(new Set(requiredCases).size, 2);
+  assert.deepEqual([...script.matchAll(/^run_case (\w+)/gm)].map(m => m[1]), requiredCases);
+  assert.deepEqual([...ui.matchAll(/func (test\w+)\(/g)].map(m => m[1]).sort(), [...requiredCases].sort());
+  assert.ok(script.includes('-only-testing:"MeshGramUITests/FriendshipUITests/$method"'));
+  assert.match(script, /run_case\(\) \([\s\S]*simctl create[\s\S]*trap cleanup EXIT/);
   assert.match(ui, /alert\.buttons\["Отмена"\]\.tap\(\)/);
   assert.match(ui, /alert\.buttons\["Создать список"\]\.tap\(\)/);
   assert.match(ui, /app\.terminate\(\); app\.launch\(\)/);
@@ -177,4 +182,51 @@ test('UI smoke uses only a new CI simulator and exports bounded screenshots, nev
   assert.ok(isolated.includes('git sparse-checkout set ios .github/workflows app/src/main/java/com/meshchat/app/mesh'));
   assert.doesNotMatch(isolated, /meshgram-ios-synthetic-vector|meshgram-ios-device/);
   assert.match(isolated, /meshgram-ios-ui\/artifacts\//);
+});
+
+function successfulLog(method) {
+  const test = "Test Case '-[MeshGramUITests.FriendshipUITests " + method + "]' ";
+  return test + 'started.\n' + test + 'passed (2.125 seconds).\n'
+    + 'Executed 1 test, with 0 failures (0 unexpected)\n';
+}
+
+test('one exact XCTest pass is required even if console totals look successful', () => {
+  const [method, other] = requiredCases;
+  const log = successfulLog(method);
+  assert.equal(checkLog(method, log).seconds, 2.125);
+  for (const invalid of ['', successfulLog(other), log + log, log.replace('passed', 'skipped'),
+    log.replace('0 failures', '1 failure'), log + 'Executed 2 tests, with 0 failures']) {
+    assert.equal(checkLog(method, invalid).passed, false);
+  }
+});
+
+test('a successful simulator cannot hide a missing case, failed command or incomplete export', () => {
+  const commit = 'a'.repeat(40);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  for (const fault of ['none', 'missing', 'wrong-test', 'build', 'export', 'lost-image']) {
+    const work = mkdtempSync(join(tmpdir(), 'meshgram-test-report-'));
+    mkdirSync(join(work, 'artifacts'));
+    writeFileSync(join(work, 'selection.json'), '{}');
+    for (const [index, method] of requiredCases.entries()) {
+      const problem = index === 1 ? fault : 'none';
+      if (problem === 'missing') continue;
+      const dir = join(work, method);
+      mkdirSync(join(dir, 'raw-attachments'), { recursive: true });
+      writeFileSync(join(dir, 'status.txt'), problem === 'build' ? '65 0' : problem === 'export' ? '0 1' : '0 0');
+      writeFileSync(join(dir, 'ui-test.log'), successfulLog(problem === 'wrong-test' ? requiredCases[0] : method));
+      writeFileSync(join(dir, 'raw-attachments', 'first.png'), png);
+      if (problem !== 'lost-image') writeFileSync(join(dir, 'raw-attachments', 'second.png'), png);
+    }
+    const result = spawnSync(process.execPath, [join(root, 'Tools/simulator-report.mjs')], {
+      env: { ...process.env, MESHGRAM_UI_WORK: work, GITHUB_SHA: commit }, encoding: 'utf8',
+    });
+    assert.equal(result.status === 0, fault === 'none', fault + ': ' + result.stderr);
+    if (fault === 'missing') continue;
+    const report = JSON.parse(readFileSync(join(work, 'artifacts/ui-summary.json'), 'utf8'));
+    assert.equal(report.passed, fault === 'none', fault);
+    assert.equal(report.uiTestCases, 2);
+    assert.equal(report.uiFailures, 0);
+    assert.deepEqual(report.cases.map(c => c.method), requiredCases);
+    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, fault === 'lost-image' ? 1 : 2]);
+  }
 });

@@ -50,63 +50,48 @@ app="$work/DerivedData/Build/Products/Debug-iphonesimulator/MeshGram.app"
 codesign --verify --strict "$app"
 codesign -dv --verbose=2 "$app" 2> "$work/simulator-signature.log"
 grep -qx 'Signature=adhoc' "$work/simulator-signature.log"
-device=$(xcrun simctl create "MeshGram-UI-${GITHUB_RUN_ID:?}" "$(cat "$work/type-id.txt")" "$(cat "$work/runtime-id.txt")")
-[[ "$device" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
-cleanup() {
-  xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
-  xcrun simctl delete "$device" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-xcrun simctl boot "$device"
-xcrun simctl bootstatus "$device" -b
-test_status=0
-if xcodebuild -project "$root/MeshGram.xcodeproj" -scheme MeshGramUI \
-  -destination "platform=iOS Simulator,id=$device" -destination-timeout 60 \
-  -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/results.xcresult" \
-  -parallel-testing-enabled NO ARCHS="$MESHGRAM_UI_ARCH" ONLY_ACTIVE_ARCH=YES \
-  -test-timeouts-enabled YES -maximum-test-execution-time-allowance 300 \
-  -default-test-execution-time-allowance 300 \
-  CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
-  DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
-  test-without-building 2>&1 | tee "$work/ui-test.log"; then
+# Each method starts without a list or identity. Only its own simulator is disposable.
+run_case() (
+  method=$1
+  case_dir="$work/$method"
+  mkdir "$case_dir"
+  device=$(xcrun simctl create "MeshGram-UI-${GITHUB_RUN_ID:?}-$method" "$(cat "$work/type-id.txt")" "$(cat "$work/runtime-id.txt")")
+  [[ "$device" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
+  cleanup() {
+    xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
+    xcrun simctl delete "$device" >/dev/null 2>&1 || true
+  }
+  trap cleanup EXIT
+  xcrun simctl boot "$device"
+  xcrun simctl bootstatus "$device" -b
   test_status=0
-else
-  codes=("${PIPESTATUS[@]}")
-  test_status=${codes[0]}
-  if [[ "$test_status" == 0 ]]; then test_status=${codes[1]}; fi
-fi
-export_status=0
-if [[ -d "$work/results.xcresult" ]]; then
-  xcrun xcresulttool export attachments --path "$work/results.xcresult" --output-path "$work/raw-attachments" || export_status=$?
-else
-  export_status=1
-fi
-export MESHGRAM_UI_TEST_STATUS="$test_status" MESHGRAM_UI_EXPORT_STATUS="$export_status"
-python3 - <<'PY'
-import hashlib, json, os, re, shutil
-from pathlib import Path
-work = Path(os.environ['MESHGRAM_UI_WORK'])
-raw = work/'raw-attachments'
-images = []
-for source in sorted(raw.rglob('*.png')) if raw.exists() else []:
-    assert not source.is_symlink() and source.resolve().is_relative_to(raw.resolve())
-    assert source.stat().st_size <= 12 * 1024**2 and len(images) < 6
-    with source.open('rb') as stream:
-        assert stream.read(8) == b'\x89PNG\r\n\x1a\n'
-    target = work/'artifacts'/f'friendship-ui-{len(images)+1:02}.png'
-    shutil.copyfile(source, target)
-    images.append({'name':target.name, 'bytes':target.stat().st_size, 'sha256':hashlib.sha256(target.read_bytes()).hexdigest()})
-code = int(os.environ['MESHGRAM_UI_TEST_STATUS'])
-export_code = int(os.environ['MESHGRAM_UI_EXPORT_STATUS'])
-log = (work/'ui-test.log').read_text(errors='replace')
-totals = [(int(count), int(failures)) for count, failures in re.findall(r'Executed (\d+) tests?, with (\d+) failures?', log)]
-executed = max((count for count, _ in totals), default=0)
-failures = max((failures for _, failures in totals), default=None)
-case_passed = bool(re.search(r'testRussianSetupCancelAndPersistenceOnFreshSimulator[^\n]*passed', log))
-summary = dict(json.loads((work/'selection.json').read_text()), commit=os.environ['GITHUB_SHA'],
-               exitCode=code, exportExitCode=export_code, uiTestCases=executed, uiFailures=failures, casePassed=case_passed,
-               passed=code == 0 and export_code == 0 and bool(images) and executed == 1 and failures == 0 and case_passed,
-               screenshots=images, ownerDevicesUsed=False, ownerCredentialsUsed=False, fullResultUploaded=False)
-(work/'artifacts'/'ui-summary.json').write_text(json.dumps(summary, indent=2))
-assert summary['passed'], 'UI run or screenshot export failed; not accepted'
-PY
+  if xcodebuild -project "$root/MeshGram.xcodeproj" -scheme MeshGramUI \
+    -destination "platform=iOS Simulator,id=$device" -destination-timeout 60 \
+    -derivedDataPath "$work/DerivedData" -resultBundlePath "$case_dir/results.xcresult" \
+    -only-testing:"MeshGramUITests/FriendshipUITests/$method" \
+    -parallel-testing-enabled NO ARCHS="$MESHGRAM_UI_ARCH" ONLY_ACTIVE_ARCH=YES \
+    -test-timeouts-enabled YES -maximum-test-execution-time-allowance 300 \
+    -default-test-execution-time-allowance 300 \
+    CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual \
+    DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
+    test-without-building 2>&1 | tee "$case_dir/ui-test.log"; then
+    test_status=0
+  else
+    codes=("${PIPESTATUS[@]}")
+    test_status=${codes[0]}
+    if [[ "$test_status" == 0 ]]; then test_status=${codes[1]}; fi
+  fi
+  export_status=0
+  if [[ -d "$case_dir/results.xcresult" ]]; then
+    xcrun xcresulttool export attachments --path "$case_dir/results.xcresult" --output-path "$case_dir/raw-attachments" || export_status=$?
+  else
+    export_status=1
+  fi
+  # Preserve failed results too; the final report must validate both runs.
+  printf '%s %s\n' "$test_status" "$export_status" > "$case_dir/status.txt"
+)
+
+run_case testRussianInvitationLifecycleOnFreshSimulator
+run_case testRussianSetupCancelAndPersistenceOnFreshSimulator
+node "$root/Tools/simulator-report.mjs"
+test -s "$work/artifacts/ui-summary.json"

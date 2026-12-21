@@ -44,10 +44,29 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
     }
     @MainActor
-    func testRussianSetupCancelAndPersistenceOnFreshSimulator() throws {
+    private func launchRussianApp() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
         app.launch()
+        return app
+    }
+
+    @MainActor
+    private func createList(in app: XCUIApplication) {
+        let setup = app.buttons["friendship.setup"]
+        reveal(setup, in: app)
+        setup.tap()
+        let alert = app.alerts["Создать защищённый список друзей?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.buttons["Создать список"].tap()
+        requireStatus("создан и проверен", in: app)
+        XCTAssertFalse(setup.exists)
+        XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
+    }
+
+    @MainActor
+    func testRussianSetupCancelAndPersistenceOnFreshSimulator() throws {
+        let app = launchRussianApp()
         let launchScreen = XCTAttachment(screenshot: app.screenshot())
         launchScreen.name = "friendship-launch"
         launchScreen.lifetime = .keepAlways
@@ -67,14 +86,7 @@ final class FriendshipUITests: XCTestCase {
         reveal(node, in: app)
         XCTAssertTrue(node.waitForExistence(timeout: 10))
         XCTAssertEqual(node.label, expectedNode); XCTAssertEqual(fingerprint.label, expectedFingerprint)
-        reveal(setup, in: app)
-        XCTAssertTrue(setup.exists)
-        setup.tap()
-        XCTAssertTrue(alert.waitForExistence(timeout: 5))
-        alert.buttons["Создать список"].tap()
-        requireStatus("создан и проверен", in: app)
-        XCTAssertFalse(setup.exists)
-        XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
+        createList(in: app)
         let stop = app.buttons["Остановить поиск"]
         reveal(stop, in: app, towardTop: true)
         stop.tap()
@@ -91,6 +103,16 @@ final class FriendshipUITests: XCTestCase {
         attachment.name = "friendship-ready"
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    @MainActor
+    func testRussianInvitationLifecycleOnFreshSimulator() throws {
+        let app = launchRussianApp()
+        createList(in: app)
+        app.terminate(); app.launch()
+        requireStatus("список прочитан", in: app)
+        XCTAssertFalse(app.buttons["friendship.setup"].exists)
+        XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
 
         let invite = app.buttons["friendship.invite"]
         let issue = app.buttons["invite.issue"], copy = app.buttons["invite.copy"]
