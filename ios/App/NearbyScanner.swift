@@ -111,18 +111,28 @@ final class NearbyScanner: NSObject, ObservableObject, CBCentralManagerDelegate 
         guard let candidate = confirmationCandidate(for: peerId), let book = contactBook else { return nil }
         return book.match(nodeId: candidate.nodeId, fingerprint: candidate.fingerprint)
     }
-    func confirmContact(_ candidate: ContactConfirmationGate.Candidate) {
-        guard confirmationCandidate(for: candidate.peerId) == candidate else {
+    func confirmationCandidate(matching preview: FriendInvitePreview) -> ContactConfirmationGate.Candidate? {
+        guard let book = contactBook, let identity = searchIdentity, identity.nodeId == publicIdentity?.nodeId,
+              let candidate = confirmationGate.candidate(matching: preview, pins: book,
+                  nowMs: Int64(Date().timeIntervalSince1970 * 1000)),
+              confirmationCandidate(for: candidate.peerId) == candidate,
+              connections[candidate.peerId]?.peripheral.state == .connected else { return nil }
+        return candidate
+    }
+    func confirmContact(_ candidate: ContactConfirmationGate.Candidate, matching preview: FriendInvitePreview? = nil) -> Bool {
+        guard confirmationCandidate(for: candidate.peerId) == candidate,
+              preview.map({ confirmationCandidate(matching: $0) == candidate }) ?? true else {
             status = "Данные узла изменились или поиск остановлен. Сверьте ключи ещё раз."
-            return
+            return false
         }
         do {
             let book = try ContactPins.confirm(candidate, gate: confirmationGate, storage: ContactKeychainStore(),
-                confirmedAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+                confirmedAtMs: Int64(Date().timeIntervalSince1970 * 1000), matching: preview)
             contactBook = book
             confirmedContacts = book.contacts
             contactsAvailable = true
             status = "Ключи контакта сохранены на этом iPhone. Отправка сообщений ещё не подключена."
+            return true
         } catch ContactPinError.changedKey {
             status = "Ключи контакта изменились. Прежние ключи сохранены, замена запрещена."
         } catch ContactPinError.staleConfirmation {
@@ -135,6 +145,7 @@ final class NearbyScanner: NSObject, ObservableObject, CBCentralManagerDelegate 
             contactsAvailable = false
             contactStorageStatus = "Не удалось проверить сохранение контакта. Подтверждение выключено; данные не очищаются."
         }
+        return false
     }
     private func loadIdentity() -> LocalIdentity? {
         defer { Task { @MainActor [weak self] in self?.discardStaleFriendship() } }

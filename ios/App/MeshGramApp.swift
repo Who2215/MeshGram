@@ -56,7 +56,7 @@ private struct NearbyScreen: View {
                     }
                 }
                 if let identity = scanner.publicIdentity, let model = scanner.friendship(for: identity) {
-                    FriendshipPane(model: model)
+                    FriendshipPane(model: model, scanner: scanner)
                         .id(identity.nodeId + "|" + identity.fingerprint)
                 }
                 Section("Устройства рядом") {
@@ -105,7 +105,7 @@ private struct NearbyScreen: View {
         .alert(item: $pendingConfirmation) { candidate in
             Alert(title: Text("Сравните ключи на двух телефонах"),
                 message: Text("Идентификатор: \(candidate.nodeId)\n\nОтпечаток: \(candidate.fingerprint)\n\nПодтвердите только после полного совпадения на телефоне собеседника. Это сохранит ключи только на этом iPhone, без автоматической дружбы или отправки сообщения."),
-                primaryButton: .default(Text("Ключи совпадают")) { scanner.confirmContact(candidate) },
+                primaryButton: .default(Text("Ключи совпадают")) { _ = scanner.confirmContact(candidate) },
                 secondaryButton: .cancel(Text("Отмена")))
         }
         .onChange(of: scenePhase) { phase in

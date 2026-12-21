@@ -147,9 +147,9 @@ final class FriendshipModel: ObservableObject {
         return owner
     }
 
-    fileprivate func checkBeforeCopy(_ expected: InvitationVersion) throws {
+    fileprivate func verifyCurrentState(_ expected: InvitationVersion) throws {
         _ = try verifyInvitation(expected)
-        // A second writer may have consumed or revoked this code since it was issued.
+        // A second writer may have changed an invitation or blocked a contact.
         do {
             guard let repository, try repository.load() == state, identityIsCurrent() else {
                 throw FriendStoreError.conflict
@@ -167,6 +167,22 @@ final class FriendshipModel: ObservableObject {
         let pins = try ContactPins.load(from: ContactKeychainStore())
         return try FriendInvitePreview(code, localNodeId: owner.nodeId, localFingerprint: owner.publicFingerprint,
                                        pins: pins, now: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    fileprivate func allowsKeyComparison(_ preview: FriendInvitePreview) -> Bool {
+        guard phase == .ready, identityIsCurrent(), let state, repository?.state == state else { return false }
+        return !state.records.contains {
+            $0.nodeId == preview.nodeId && ($0.blocked || $0.fingerprint != preview.fingerprint)
+        }
+    }
+
+    fileprivate func confirmPreviewKeys(_ candidate: ContactConfirmationGate.Candidate,
+                                        preview: FriendInvitePreview, scanner: NearbyScanner) -> Bool {
+        guard let state, scanner.publicIdentity == identity, allowsKeyComparison(preview) else { return false }
+        do {
+            try verifyCurrentState(InvitationVersion(state))
+            return scanner.confirmContact(candidate, matching: preview)
+        } catch { return false }
     }
 
     fileprivate func confirmInvitation(_ expected: InvitationVersion, alias: String?) throws -> String? {
@@ -226,6 +242,7 @@ final class FriendshipModel: ObservableObject {
 @MainActor
 struct FriendshipPane: View {
     @ObservedObject private var model: FriendshipModel
+    let scanner: NearbyScanner
     private enum Confirmation: Identifiable {
         case setup, accept(FriendRecord), block(FriendRecord)
         var id: String {
@@ -256,7 +273,10 @@ struct FriendshipPane: View {
     @State private var confirmation: Confirmation?
     @State private var showingInvitation = false
     @State private var showingPreview = false
-    init(model: FriendshipModel) { self.model = model }
+    init(model: FriendshipModel, scanner: NearbyScanner) {
+        self.model = model
+        self.scanner = scanner
+    }
     var body: some View {
         Section("Дружба") {
             Text(model.status).font(.footnote).foregroundStyle(.secondary)
@@ -297,7 +317,7 @@ struct FriendshipPane: View {
                     Label("Проверить приглашение", systemImage: "envelope.open")
                 }
                 .accessibilityIdentifier("friendship.preview")
-                .sheet(isPresented: $showingPreview) { InvitationPreviewForm(model: model) }
+                .sheet(isPresented: $showingPreview) { InvitationPreviewForm(model: model, scanner: scanner) }
             }
             Text("Подтверждённый ключ сам по себе не означает дружбу. Принятие и блокировка требуют вашего подтверждения и сохраняются только на этом iPhone. Ответы, отправка заявок и чат ещё не подключены.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -322,10 +342,13 @@ struct FriendshipPane: View {
 @MainActor
 private struct InvitationPreviewForm: View {
     @ObservedObject var model: FriendshipModel
+    @ObservedObject var scanner: NearbyScanner
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
     @State private var result: FriendInvitePreview?
+    @State private var pendingKeys: ContactConfirmationGate.Candidate?
+    @State private var savedKeys = false
     @State private var error: String?
     @FocusState private var editing: Bool
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -349,13 +372,34 @@ private struct InvitationPreviewForm: View {
                 if let result {
                     Section("Подпись проверена") {
                         Text(verbatim: result.alias).font(.headline)
-                        Text(result.matchesSavedKeys ? "Ключи совпадают с сохранёнными." :
+                        Text(savedKeys ? "Ключи сохранены на этом iPhone." :
+                             result.matchesSavedKeys ? "Ключи совпадают с сохранёнными." :
                              "Ключи не подтверждены. Сверьте отпечаток с отправителем лично.")
                         Text("Идентификатор узла").font(.caption).foregroundStyle(.secondary)
                         Text(verbatim: result.nodeId).font(.system(.caption, design: .monospaced))
                         Text("Отпечаток ключей").font(.caption).foregroundStyle(.secondary)
                         Text(verbatim: result.fingerprint).font(.system(.caption, design: .monospaced))
                             .accessibilityIdentifier("preview.fingerprint")
+                        if !savedKeys && !result.matchesSavedKeys {
+                            if !model.allowsKeyComparison(result) || !scanner.contactsAvailable {
+                                Text("Сверка недоступна. Проверьте состояние контакта и хранилища.")
+                            } else if let candidate = scanner.confirmationCandidate(matching: result) {
+                                Button("Сверить ключи рядом") {
+                                    guard scenePhase == .active, model.allowsKeyComparison(result),
+                                          scanner.confirmationCandidate(matching: result) == candidate else {
+                                        clear()
+                                        error = "Данные устройства изменились или связь прервалась. Повторите сверку."
+                                        return
+                                    }
+                                    pendingKeys = candidate
+                                }
+                                    .accessibilityIdentifier("preview.compareKeys")
+                            } else {
+                                Text("Для сверки нужен один подходящий узел рядом. Запустите поиск и проверьте код ещё раз.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("preview.nearbyRequired")
+                            }
+                        }
                     }
                     Section {
                         let expiry = Date(timeIntervalSince1970: Double(result.expiresAtMs) / 1000)
@@ -399,10 +443,30 @@ private struct InvitationPreviewForm: View {
             }
         }
         .privacySensitive()
+        .alert("Сравните данные на двух телефонах", isPresented: Binding(
+            get: { pendingKeys != nil }, set: { if !$0 { pendingKeys = nil } }),
+               presenting: pendingKeys) { candidate in
+            Button("Данные совпадают, сохранить ключи") {
+                guard scenePhase == .active, let result else { clear(); return }
+                if model.confirmPreviewKeys(candidate, preview: result, scanner: scanner) {
+                    savedKeys = true
+                } else {
+                    clear()
+                    error = "Не удалось подтвердить ключи. Проверьте контакт и повторите сверку."
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { candidate in
+            Text("Идентификатор: \(candidate.nodeId)\n\nОтпечаток: \(candidate.fingerprint)\n\nСравните оба значения полностью. Ключи сохранятся только на этом iPhone. Заявка не отправится.")
+        }
         .onReceive(clock) { time in
             if let result, Int64(time.timeIntervalSince1970 * 1000) >= result.expiresAtMs {
                 clear()
                 error = "Срок приглашения истёк."
+            } else if let pendingKeys, let result,
+                      !model.allowsKeyComparison(result) || scanner.confirmationCandidate(matching: result) != pendingKeys {
+                clear()
+                error = "Данные устройства изменились или связь прервалась. Повторите сверку."
             }
         }
         .onChange(of: scenePhase) { phase in
@@ -434,6 +498,8 @@ private struct InvitationPreviewForm: View {
         editing = false
         draft = ""
         result = nil
+        pendingKeys = nil
+        savedKeys = false
         error = nil
     }
 }
@@ -598,7 +664,7 @@ private struct InvitationForm: View {
     private func copy(_ item: Issued) {
         guard scenePhase == .active, issued?.version == item.version else { return }
         do {
-            try model.checkBeforeCopy(item.version)
+            try model.verifyCurrentState(item.version)
             let time = Date()
             guard item.version.isActive(at: time) else { throw ConsentError.expired }
             UIPasteboard.general.setItems([[UTType.plainText.identifier: item.code]], options: [

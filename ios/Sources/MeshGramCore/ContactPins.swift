@@ -110,9 +110,28 @@ public struct ContactConfirmationGate {
         observed[peerId] = Observed(candidate: candidate, hello: hello)
     }
     public func candidate(for peerId: UUID) -> Candidate? { observed[peerId]?.candidate }
+
+    // A preview can select a direct observation, never create one or grant trust.
+    public func candidate(matching preview: FriendInvitePreview, pins: ContactBook, nowMs: Int64) -> Candidate? {
+        guard nowMs > 0, nowMs < preview.expiresAtMs, !preview.matchesSavedKeys,
+              pins.match(nodeId: preview.nodeId, fingerprint: preview.fingerprint) == .unconfirmed else { return nil }
+        var match: Candidate?
+        for item in observed.values {
+            let candidate = item.candidate
+            guard candidate.nodeId == preview.nodeId || candidate.fingerprint == preview.fingerprint else { continue }
+            guard match == nil, candidate.nodeId == preview.nodeId, candidate.fingerprint == preview.fingerprint,
+                  (try? checkFresh(item.hello, nowMs: nowMs)) != nil else { return nil }
+            match = candidate
+        }
+        return match
+    }
+
     public mutating func invalidate(_ peerId: UUID) { observed.removeValue(forKey: peerId) }
     public mutating func invalidateAll() { observed.removeAll() }
     private func checkFresh(_ hello: HelloPacket, nowMs: Int64) throws {
+        // Private zero-hop packets are invitations, not nearby greetings.
+        // Keep the separate public, local-only discovery format.
+        guard hello.maxHops > 0 || hello.discoverable == true else { throw ContactPinError.invalidRecord }
         let difference = hello.createdAtMs.subtractingReportingOverflow(nowMs)
         guard nowMs > 0, hello.createdAtMs > 0, hello.hops == 0, !difference.overflow,
               (-Int64(900_000)...Int64(120_000)).contains(difference.partialValue) else { throw ContactPinError.staleConfirmation }
@@ -137,9 +156,13 @@ public enum ContactPins {
     }
     // Called only from an explicit owner action. No trust is published before persistent readback.
     public static func confirm(_ candidate: ContactConfirmationGate.Candidate, gate: ContactConfirmationGate,
-                               storage: any ContactPinStorage, confirmedAtMs: Int64) throws -> ContactBook {
+                               storage: any ContactPinStorage, confirmedAtMs: Int64,
+                               matching preview: FriendInvitePreview? = nil) throws -> ContactBook {
         let hello = try gate.hello(for: candidate, nowMs: confirmedAtMs)
         var book = try load(from: storage)
+        if let preview, gate.candidate(matching: preview, pins: book, nowMs: confirmedAtMs) != candidate {
+            throw ContactPinError.staleConfirmation
+        }
         let record = try book.confirm(hello, at: confirmedAtMs)
         let written = try storage.add(record)
         guard written.hasSameKeys(as: record) else { throw ContactPinError.changedKey }

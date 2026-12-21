@@ -39,6 +39,106 @@ final class ContactPinsTests: XCTestCase {
         try ContactPins.confirm(candidate, gate: gate, storage: storage, confirmedAtMs: at ?? time)
     }
 
+    private func invite(_ sender: LocalIdentity, age: Int64 = 0) throws -> String {
+        try FriendInviteCodec.make(identity: sender, token: UUID().uuidString,
+                                   alias: "Гость", createdAtMs: time - age)
+    }
+
+    private func preview(_ code: String, pins: ContactBook = ContactBook()) throws -> FriendInvitePreview {
+        try FriendInvitePreview(code, localNodeId: local, localFingerprint: LocalIdentity(nodeId: local).publicFingerprint,
+                                pins: pins, now: time)
+    }
+
+    func testInvitationCannotServeAsItsOwnNearbyGreeting() throws {
+        let sender = LocalIdentity(), storage = Memory(), peer = UUID()
+        var gate = ContactConfirmationGate()
+        let packet = try FriendInviteCodec.parse(invite(sender), localNodeId: local, pins: ContactBook(), now: time)
+        let previous = try observe(sender, gate: &gate, peer: peer)
+        XCTAssertThrowsError(try gate.observe(packet, peerId: peer, localNodeId: local, nowMs: time))
+        XCTAssertNil(gate.candidate(for: peer))
+        XCTAssertThrowsError(try confirm(previous, gate: gate, storage: storage))
+        XCTAssertEqual(storage.addCalls, 0)
+    }
+
+    func testPublicLocalOnlyGreetingRemainsEligible() throws {
+        let sender = LocalIdentity(), peer = UUID()
+        var gate = ContactConfirmationGate()
+        let hello = try PacketCrypto.makeHello(identity: sender, createdAtMs: time)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(hello)) as? [String: Any])
+        fields["maxHops"] = 0
+        fields["discoverable"] = true
+        func packet() throws -> HelloPacket {
+            try JSONDecoder().decode(HelloPacket.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let bytes = try packet().signingBytes
+        fields["signature"] = try sender.signingKey.signature(for: bytes).derRepresentation.base64EncodedString()
+        try gate.observe(packet(), peerId: peer, localNodeId: local, nowMs: time)
+        XCTAssertEqual(gate.candidate(for: peer)?.fingerprint, sender.publicFingerprint)
+    }
+
+    func testPreviewOnlySelectsAndExplicitConfirmationPersistsExactMatch() throws {
+        let sender = LocalIdentity(), storage = Memory(), empty = ContactBook()
+        var gate = ContactConfirmationGate()
+        let code = try invite(sender, age: 3_600_000)
+        let view = try preview(code)
+        XCTAssertNil(gate.candidate(matching: view, pins: empty, nowMs: time))
+        _ = try observe(LocalIdentity(), gate: &gate)
+        let candidate = try observe(sender, gate: &gate)
+        XCTAssertEqual(gate.candidate(matching: view, pins: empty, nowMs: time), candidate)
+        XCTAssertEqual(storage.addCalls, 0)
+        let saved = try ContactPins.confirm(candidate, gate: gate, storage: storage, confirmedAtMs: time, matching: view)
+        XCTAssertEqual(saved.match(nodeId: view.nodeId, fingerprint: view.fingerprint), .confirmed)
+        XCTAssertNil(gate.candidate(matching: view, pins: saved, nowMs: time))
+        XCTAssertNil(gate.candidate(matching: try preview(code, pins: saved), pins: empty, nowMs: time))
+        XCTAssertThrowsError(try ContactPins.confirm(candidate, gate: gate, storage: storage, confirmedAtMs: time, matching: view))
+        XCTAssertEqual(storage.addCalls, 1)
+    }
+
+    func testPreviewRejectsConflictingAndAmbiguousObservations() throws {
+        let sender = LocalIdentity(), storage = Memory(), pins = ContactBook()
+        let view = try preview(invite(sender))
+        var gate = ContactConfirmationGate()
+        let original = try observe(sender, gate: &gate)
+        for conflict in [LocalIdentity(nodeId: sender.nodeId),
+                         LocalIdentity(encryptionKey: sender.encryptionKey, signingKey: sender.signingKey), sender] {
+            let other = try observe(conflict, gate: &gate)
+            XCTAssertNil(gate.candidate(matching: view, pins: pins, nowMs: time))
+            XCTAssertThrowsError(try ContactPins.confirm(original, gate: gate, storage: storage, confirmedAtMs: time, matching: view))
+            gate.invalidate(other.peerId)
+        }
+        XCTAssertEqual(storage.addCalls, 0)
+    }
+
+    func testPreviewCannotReplaceKeysSavedWhileComparing() throws {
+        let sender = LocalIdentity(), storage = Memory()
+        var gate = ContactConfirmationGate(), otherGate = ContactConfirmationGate()
+        let view = try preview(invite(sender))
+        let candidate = try observe(sender, gate: &gate)
+        XCTAssertEqual(gate.candidate(matching: view, pins: ContactBook(), nowMs: time), candidate)
+        let changed = try observe(LocalIdentity(nodeId: sender.nodeId), gate: &otherGate)
+        XCTAssertNil(otherGate.candidate(matching: view, pins: ContactBook(), nowMs: time))
+        let existing = try confirm(changed, gate: otherGate, storage: storage)
+        XCTAssertThrowsError(try ContactPins.confirm(candidate, gate: gate, storage: storage, confirmedAtMs: time, matching: view))
+        XCTAssertEqual(storage.records, existing.contacts)
+        XCTAssertEqual(storage.addCalls, 1)
+    }
+
+    func testPreviewRechecksExpiryObservationAndDisconnectAtConfirmation() throws {
+        let sender = LocalIdentity(), storage = Memory(), pins = ContactBook()
+        var gate = ContactConfirmationGate()
+        let view = try preview(invite(sender, age: FriendInviteCodec.lifetimeMs - 1))
+        let candidate = try observe(sender, gate: &gate)
+        XCTAssertEqual(gate.candidate(matching: view, pins: pins, nowMs: time), candidate)
+        XCTAssertThrowsError(try ContactPins.confirm(candidate, gate: gate, storage: storage, confirmedAtMs: time + 1, matching: view))
+        let current = try preview(invite(sender))
+        XCTAssertNil(gate.candidate(matching: current, pins: pins, nowMs: time + 900_001))
+        let replacement = try observe(sender, gate: &gate, peer: candidate.peerId)
+        XCTAssertThrowsError(try ContactPins.confirm(candidate, gate: gate, storage: storage, confirmedAtMs: time, matching: current))
+        gate.invalidateAll()
+        XCTAssertThrowsError(try ContactPins.confirm(replacement, gate: gate, storage: storage, confirmedAtMs: time, matching: current))
+        XCTAssertEqual(storage.addCalls, 0)
+    }
+
     func testObservationDoesNotPersistWithoutExplicitConfirmation() throws {
         let storage = Memory(); var gate = ContactConfirmationGate()
         let candidate = try observe(LocalIdentity(), gate: &gate)
