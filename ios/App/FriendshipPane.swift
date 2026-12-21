@@ -161,6 +161,14 @@ final class FriendshipModel: ObservableObject {
         }
     }
 
+    fileprivate func previewInvitation(_ code: String) throws -> FriendInvitePreview {
+        guard let state else { throw FriendStoreError.notLoaded }
+        let owner = try verifyInvitation(InvitationVersion(state))
+        let pins = try ContactPins.load(from: ContactKeychainStore())
+        return try FriendInvitePreview(code, localNodeId: owner.nodeId, localFingerprint: owner.publicFingerprint,
+                                       pins: pins, now: Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
     fileprivate func confirmInvitation(_ expected: InvitationVersion, alias: String?) throws -> String? {
         let owner = try verifyInvitation(expected)
         guard let repository else { throw FriendStoreError.notLoaded }
@@ -247,6 +255,7 @@ struct FriendshipPane: View {
     }
     @State private var confirmation: Confirmation?
     @State private var showingInvitation = false
+    @State private var showingPreview = false
     init(model: FriendshipModel) { self.model = model }
     var body: some View {
         Section("Дружба") {
@@ -284,6 +293,11 @@ struct FriendshipPane: View {
                 }
                 .accessibilityIdentifier("friendship.invite")
                 .sheet(isPresented: $showingInvitation) { InvitationForm(model: model) }
+                Button { showingPreview = true } label: {
+                    Label("Проверить приглашение", systemImage: "envelope.open")
+                }
+                .accessibilityIdentifier("friendship.preview")
+                .sheet(isPresented: $showingPreview) { InvitationPreviewForm(model: model) }
             }
             Text("Подтверждённый ключ сам по себе не означает дружбу. Принятие и блокировка требуют вашего подтверждения и сохраняются только на этом iPhone. Ответы, отправка заявок и чат ещё не подключены.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -302,6 +316,120 @@ struct FriendshipPane: View {
         } message: { action in
             Text(action.message)
         }
+    }
+}
+
+@MainActor
+private struct InvitationPreviewForm: View {
+    @ObservedObject var model: FriendshipModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var draft = ""
+    @State private var result: FriendInvitePreview?
+    @State private var error: String?
+    @FocusState private var editing: Bool
+    private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    private var input: Binding<String> {
+        Binding(get: { draft }, set: { value in
+            guard value.utf8.count <= FriendInviteCodec.maximumInputBytes else {
+                draft = ""
+                error = "Код слишком длинный. Вставьте только приглашение."
+                return
+            }
+            draft = value
+            error = nil
+        })
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let result {
+                    Section("Подпись проверена") {
+                        Text(verbatim: result.alias).font(.headline)
+                        Text(result.matchesSavedKeys ? "Ключи совпадают с сохранёнными." :
+                             "Ключи не подтверждены. Сверьте отпечаток с отправителем лично.")
+                        Text("Идентификатор узла").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: result.nodeId).font(.system(.caption, design: .monospaced))
+                        Text("Отпечаток ключей").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: result.fingerprint).font(.system(.caption, design: .monospaced))
+                            .accessibilityIdentifier("preview.fingerprint")
+                    }
+                    Section {
+                        let expiry = Date(timeIntervalSince1970: Double(result.expiresAtMs) / 1000)
+                        Text("Срок по коду: до \(expiry.formatted(date: .numeric, time: .shortened))")
+                        Text("Без связи с отправителем нельзя узнать, отозван код или уже использован.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Button("Проверить другой код") { clear() }
+                    }
+                } else {
+                    Section {
+                        SecureField("Код или ссылка", text: input)
+                            .focused($editing)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("preview.code")
+                        Button("Проверить код") { check() }
+                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .accessibilityIdentifier("preview.verify")
+                        if let error {
+                            Text(error).font(.footnote).foregroundStyle(.orange)
+                                .accessibilityIdentifier("preview.error")
+                        }
+                    } header: {
+                        Text("Полученное приглашение")
+                    } footer: {
+                        Text("Вставьте приглашение вручную. Проверка выполняется только на этом iPhone и не открывает ссылку.")
+                    }
+                }
+                Text("Просмотр не добавляет контакт, не подтверждает ключи и не отправляет заявку.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .navigationTitle("Проверка приглашения")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { clear(); dismiss() }.accessibilityIdentifier("preview.close")
+                }
+            }
+        }
+        .privacySensitive()
+        .onReceive(clock) { time in
+            if let result, Int64(time.timeIntervalSince1970 * 1000) >= result.expiresAtMs {
+                clear()
+                error = "Срок приглашения истёк."
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { clear(); dismiss() }
+        }
+        .onChange(of: model.phase) { phase in
+            if phase != .ready { clear(); dismiss() }
+        }
+        .onDisappear { clear() }
+    }
+
+    private func check() {
+        guard scenePhase == .active, model.phase == .ready else { clear(); return }
+        editing = false
+        defer { draft = "" }
+        do {
+            result = try model.previewInvitation(draft)
+            error = nil
+        } catch MeshProtocolError.untrustedPeer {
+            self.error = "Это ваш код или ключи не совпадают с сохранёнными."
+        } catch is MeshProtocolError, is DecodingError, is ConsentError {
+            self.error = "Код не прошёл проверку. Уточните код и срок действия у отправителя."
+        } catch {
+            self.error = "Не удалось проверить приглашение. Проверьте код и доступность сохранённых ключей."
+        }
+    }
+
+    private func clear() {
+        editing = false
+        draft = ""
+        result = nil
+        error = nil
     }
 }
 

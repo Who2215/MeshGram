@@ -103,6 +103,40 @@ final class FriendshipUITests: XCTestCase {
         attachment.name = "friendship-ready"
         attachment.lifetime = .keepAlways
         add(attachment)
+
+        let preview = app.buttons["friendship.preview"]
+        reveal(preview, in: app)
+        preview.tap()
+        let field = app.secureTextFields["preview.code"], verify = app.buttons["preview.verify"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertTrue(verify.exists)
+        XCTAssertFalse(verify.isEnabled)
+        field.tap()
+        field.typeText("12345")
+        XCTAssertTrue(verify.isEnabled)
+        verify.tap()
+        let error = app.staticTexts["preview.error"]
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertEqual(error.label, "Код не прошёл проверку. Уточните код и срок действия у отправителя.")
+        XCTAssertFalse(verify.isEnabled)
+        XCTAssertFalse(app.staticTexts["preview.fingerprint"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        let rejected = XCTAttachment(screenshot: app.screenshot())
+        rejected.name = "friendship-preview-rejected"
+        rejected.lifetime = .keepAlways
+        add(rejected)
+        app.buttons["preview.close"].tap()
+        reveal(preview, in: app)
+        preview.tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertFalse(verify.isEnabled)
+        XCTAssertFalse(error.exists)
+        app.buttons["preview.close"].tap()
+        let reload = app.buttons["friendship.reload"]
+        reveal(reload, in: app, towardTop: true)
+        reload.tap()
+        requireStatus("список прочитан", in: app)
+        XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
     }
 
     @MainActor
