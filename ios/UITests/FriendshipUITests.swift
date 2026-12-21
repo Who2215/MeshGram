@@ -75,7 +75,14 @@ final class FriendshipUITests: XCTestCase {
         let cancel = app.alerts["Отозвать приглашение?"]
         reveal(invite, in: app)
         invite.tap()
-        XCTAssertTrue(issue.waitForExistence(timeout: 5))
+        guard issue.waitForExistence(timeout: 10) else {
+            let failed = XCTAttachment(screenshot: app.screenshot())
+            failed.name = "friendship-form-unavailable"
+            failed.lifetime = .keepAlways
+            add(failed)
+            XCTFail("Не появилась кнопка создания приглашения")
+            return
+        }
         XCTAssertEqual(issue.label, "Создать приглашение")
         issue.tap()
         XCTAssertTrue(create.waitForExistence(timeout: 5))

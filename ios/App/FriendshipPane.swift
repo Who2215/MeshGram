@@ -281,12 +281,13 @@ struct FriendshipPane: View {
             if model.phase == .ready {
                 Button { showingInvitation = true } label: {
                     Label("Приглашение в друзья", systemImage: "person.badge.plus")
-                }.accessibilityIdentifier("friendship.invite")
+                }
+                .accessibilityIdentifier("friendship.invite")
+                .sheet(isPresented: $showingInvitation) { InvitationForm(model: model) }
             }
             Text("Подтверждённый ключ сам по себе не означает дружбу. Принятие и блокировка требуют вашего подтверждения и сохраняются только на этом iPhone. Ответы, отправка заявок и чат ещё не подключены.")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        .sheet(isPresented: $showingInvitation) { InvitationForm(model: model) }
         .alert(confirmation?.title ?? "", isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
             switch action {
@@ -336,7 +337,7 @@ private struct InvitationForm: View {
     @State private var pending: Action?
     @State private var issued: Issued?
     @State private var notice = ""
-    @State private var now = Date()
+    @State private var expired: InvitationVersion?
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private var version: InvitationVersion? { model.state.map(InvitationVersion.init) }
     private var name: String { alias.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -368,7 +369,7 @@ private struct InvitationForm: View {
                     }
                     if !version.token.isEmpty {
                         Section {
-                            if version.isActive(at: now) {
+                            if expired != version && version.isActive(at: Date()) {
                                 Text("Действует до \(version.expires.formatted(date: .numeric, time: .shortened))")
                                 if let issued, issued.version == version, scenePhase == .active {
                                     Button("Скопировать код") { copy(issued) }
@@ -409,10 +410,13 @@ private struct InvitationForm: View {
             }
         }
         .onReceive(clock) { time in
-            now = time
-            if let issued, !issued.version.isActive(at: time) { self.issued = nil; notice = "" }
+            guard let version, !version.token.isEmpty, expired != version, !version.isActive(at: time) else { return }
+            expired = version
+            issued = nil
+            notice = ""
         }
         .onChange(of: version) { current in
+            expired = nil
             if let pending, pending.version != current { self.pending = nil }
             if let issued, issued.version != current { self.issued = nil; notice = "" }
         }
