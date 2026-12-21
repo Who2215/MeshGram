@@ -139,6 +139,46 @@ final class ContactPinsTests: XCTestCase {
         XCTAssertEqual(storage.addCalls, 0)
     }
 
+    func testCancelledPreviewDecisionCannotBeReplayedAfterReopening() throws {
+        var gate = ContactConfirmationGate(), comparison = ContactConfirmationGate.Comparison()
+        let sender = LocalIdentity(), storage = Memory(), view = try preview(invite(sender))
+        let candidate = try observe(sender, gate: &gate)
+        comparison.begin(candidate)
+        let first = try XCTUnwrap(comparison.pending)
+        comparison.cancel(first)
+        XCTAssertNil(comparison.take(first, current: candidate))
+        comparison.begin(candidate)
+        let second = try XCTUnwrap(comparison.pending)
+        XCTAssertNotEqual(first, second)
+        comparison.cancel(first)
+        XCTAssertNil(comparison.take(first, current: candidate))
+        let accepted = try XCTUnwrap(comparison.take(second, current: candidate))
+        XCTAssertNil(comparison.take(second, current: candidate))
+        _ = try ContactPins.confirm(accepted, gate: gate, storage: storage, confirmedAtMs: time, matching: view)
+        XCTAssertEqual(storage.addCalls, 1)
+    }
+
+    func testPreviewDecisionExpiresOnDisconnectOrReplacementEvenWithSameKeys() throws {
+        var gate = ContactConfirmationGate(), comparison = ContactConfirmationGate.Comparison()
+        let sender = LocalIdentity(), view = try preview(invite(sender)), pins = ContactBook()
+        let original = try observe(sender, gate: &gate)
+        comparison.begin(original)
+        let disconnected = try XCTUnwrap(comparison.pending)
+        gate.invalidate(original.peerId)
+        XCTAssertNil(comparison.take(disconnected, current: gate.candidate(matching: view, pins: pins, nowMs: time)))
+        XCTAssertNil(comparison.pending)
+        let reconnected = try observe(sender, gate: &gate, peer: original.peerId)
+        comparison.begin(reconnected)
+        let old = try XCTUnwrap(comparison.pending)
+        gate.invalidate(reconnected.peerId)
+        let replacement = try observe(sender, gate: &gate)
+        let current = gate.candidate(matching: view, pins: pins, nowMs: time)
+        XCTAssertEqual(current, replacement)
+        XCTAssertNil(comparison.take(old, current: current))
+        XCTAssertNil(comparison.take(old, current: reconnected))
+        XCTAssertNil(comparison.pending)
+    }
+
     func testObservationDoesNotPersistWithoutExplicitConfirmation() throws {
         let storage = Memory(); var gate = ContactConfirmationGate()
         let candidate = try observe(LocalIdentity(), gate: &gate)

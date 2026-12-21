@@ -347,7 +347,8 @@ private struct InvitationPreviewForm: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
     @State private var result: FriendInvitePreview?
-    @State private var pendingKeys: ContactConfirmationGate.Candidate?
+    @State private var comparison = ContactConfirmationGate.Comparison()
+    @State private var showingComparison = false
     @State private var savedKeys = false
     @State private var error: String?
     @FocusState private var editing: Bool
@@ -391,7 +392,8 @@ private struct InvitationPreviewForm: View {
                                         error = "Данные устройства изменились или связь прервалась. Повторите сверку."
                                         return
                                     }
-                                    pendingKeys = candidate
+                                    comparison.begin(candidate)
+                                    showingComparison = true
                                 }
                                     .accessibilityIdentifier("preview.compareKeys")
                             } else {
@@ -443,28 +445,30 @@ private struct InvitationPreviewForm: View {
             }
         }
         .privacySensitive()
-        .alert("Сравните данные на двух телефонах", isPresented: Binding(
-            get: { pendingKeys != nil }, set: { if !$0 { pendingKeys = nil } }),
-               presenting: pendingKeys) { candidate in
+        .alert("Сравните данные на двух телефонах", isPresented: $showingComparison,
+               presenting: comparison.pending) { prompt in
             Button("Данные совпадают, сохранить ключи") {
+                guard comparison.pending == prompt else { return }
                 guard scenePhase == .active, let result else { clear(); return }
-                if model.confirmPreviewKeys(candidate, preview: result, scanner: scanner) {
+                if let candidate = comparison.take(prompt, current: scanner.confirmationCandidate(matching: result)),
+                   model.confirmPreviewKeys(candidate, preview: result, scanner: scanner) {
                     savedKeys = true
                 } else {
                     clear()
                     error = "Не удалось подтвердить ключи. Проверьте контакт и повторите сверку."
                 }
             }
-            Button("Отмена", role: .cancel) {}
-        } message: { candidate in
+            Button("Отмена", role: .cancel) { comparison.cancel(prompt) }
+        } message: { prompt in
+            let candidate = prompt.candidate
             Text("Идентификатор: \(candidate.nodeId)\n\nОтпечаток: \(candidate.fingerprint)\n\nСравните оба значения полностью. Ключи сохранятся только на этом iPhone. Заявка не отправится.")
         }
         .onReceive(clock) { time in
             if let result, Int64(time.timeIntervalSince1970 * 1000) >= result.expiresAtMs {
                 clear()
                 error = "Срок приглашения истёк."
-            } else if let pendingKeys, let result,
-                      !model.allowsKeyComparison(result) || scanner.confirmationCandidate(matching: result) != pendingKeys {
+            } else if let prompt = comparison.pending, let result,
+                      !model.allowsKeyComparison(result) || scanner.confirmationCandidate(matching: result) != prompt.candidate {
                 clear()
                 error = "Данные устройства изменились или связь прервалась. Повторите сверку."
             }
@@ -498,7 +502,8 @@ private struct InvitationPreviewForm: View {
         editing = false
         draft = ""
         result = nil
-        pendingKeys = nil
+        showingComparison = false
+        comparison = ContactConfirmationGate.Comparison()
         savedKeys = false
         error = nil
     }

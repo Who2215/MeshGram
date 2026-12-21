@@ -95,6 +95,27 @@ public struct ContactConfirmationGate {
         public let nodeId: String
         public let fingerprint: String
     }
+
+    // Reopening the dialog for the same observation must not revive an old decision.
+    public struct Comparison {
+        public struct Prompt: Equatable {
+            private let id = UUID()
+            public let candidate: Candidate
+            fileprivate init(_ candidate: Candidate) { self.candidate = candidate }
+        }
+        public private(set) var pending: Prompt?
+        public init() {}
+        public mutating func begin(_ candidate: Candidate) { pending = Prompt(candidate) }
+        public mutating func cancel(_ prompt: Prompt) {
+            if pending == prompt { pending = nil }
+        }
+        public mutating func take(_ prompt: Prompt, current: Candidate?) -> Candidate? {
+            guard pending == prompt else { return nil }
+            pending = nil
+            return current == prompt.candidate ? current : nil
+        }
+    }
+
     private struct Observed { let candidate: Candidate; let hello: HelloPacket }
     private var observed: [UUID: Observed] = [:]
     public init() {}
