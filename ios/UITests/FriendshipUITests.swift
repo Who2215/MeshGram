@@ -4,6 +4,19 @@ final class FriendshipUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
     @MainActor
+    private func returnFromHome(_ app: XCUIApplication) {
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                              object: app.buttons["invite.close"])
+        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed)
+        XCTAssertFalse(app.buttons["invite.copy"].exists)
+        XCTAssertFalse(app.buttons["invite.issue"].exists)
+    }
+
+    @MainActor
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, towardTop: Bool = false) {
         for _ in 0..<8 {
             if element.exists && element.isHittable { return }
@@ -118,6 +131,27 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertTrue(cancel.waitForExistence(timeout: 5))
         cancel.buttons["Отмена"].tap()
         XCTAssertTrue(copy.exists)
+        returnFromHome(app)
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(revoke.waitForExistence(timeout: 5))
+        XCTAssertFalse(copy.exists)
+
+        // Leaving an unanswered alert must not revoke the stored invitation.
+        revoke.tap()
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        returnFromHome(app)
+        XCTAssertFalse(cancel.exists)
+        let reload = app.buttons["friendship.reload"]
+        reveal(reload, in: app)
+        reload.tap()
+        requireStatus("список прочитан", in: app)
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(revoke.waitForExistence(timeout: 5))
+        XCTAssertEqual(issue.label, "Заменить приглашение")
+        XCTAssertFalse(copy.exists)
+        XCTAssertFalse(cancel.exists)
         revoke.tap()
         XCTAssertTrue(cancel.waitForExistence(timeout: 5))
         cancel.buttons["Отозвать"].tap()
