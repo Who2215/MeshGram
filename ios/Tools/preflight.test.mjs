@@ -146,7 +146,7 @@ test('local owner consent uses a confirmed snapshot, fresh pins and durable comm
 test('UI smoke uses only a new CI simulator and exports bounded screenshots, never owner data', () => {
   const project = read('MeshGram.xcodeproj/project.pbxproj');
   const scheme = read('MeshGram.xcodeproj/xcshareddata/xcschemes/MeshGramUI.xcscheme');
-  const script = read('Tools/check-simulator-ui.sh');
+  const script = read('Tools/check-simulator-ui.sh').replaceAll('\r\n', '\n');
   const ui = read('UITests/FriendshipUITests.swift');
   assert.match(project, /com\.apple\.product-type\.bundle\.ui-testing/);
   assert.match(project, /TEST_TARGET_NAME = MeshGram/);
@@ -168,7 +168,16 @@ test('UI smoke uses only a new CI simulator and exports bounded screenshots, nev
   assert.deepEqual([...script.matchAll(/^run_case (\w+)/gm)].map(m => m[1]), requiredCases);
   assert.deepEqual([...ui.matchAll(/func (test\w+)\(/g)].map(m => m[1]).sort(), [...requiredCases].sort());
   assert.ok(script.includes('-only-testing:"MeshGramUITests/FriendshipUITests/$method"'));
-  assert.match(script, /run_case\(\) \([\s\S]*simctl create[\s\S]*trap cleanup EXIT/);
+  const [seed, run] = script.split('run_case() (');
+  assert.match(seed, /seed=\$\(xcrun simctl create [^\n]+\nvalid_device "\$seed"\ntrap 'discard "\$seed"' EXIT/);
+  assert.ok(seed.includes('simctl bootstatus "$seed" -b\nxcrun simctl shutdown "$seed"'));
+  assert.ok(run.includes('device=$(xcrun simctl clone "$seed"'));
+  assert.ok(run.includes('valid_device "$device"\n  [[ "$device" != "$seed" ]]'));
+  assert.ok(run.includes('trap \'discard "$device"\' EXIT'));
+  assert.ok(run.includes('mkdir "$work/used-$device"'));
+  assert.ok(run.includes('simctl bootstatus "$device" -b'));
+  assert.ok(run.includes('-destination "platform=iOS Simulator,id=$device"'));
+  assert.doesNotMatch(script, /id=\$seed|simctl (install|launch)/);
   assert.match(ui, /alert\.buttons\["Отмена"\]\.tap\(\)/);
   assert.match(ui, /alert\.buttons\["Создать список"\]\.tap\(\)/);
   assert.match(ui, /app\.terminate\(\); app\.launch\(\)/);
@@ -203,15 +212,22 @@ test('one exact XCTest pass is required even if console totals look successful',
 test('a successful simulator cannot hide a missing case, failed command or incomplete export', () => {
   const commit = 'a'.repeat(40);
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
-  for (const fault of ['none', 'missing', 'wrong-test', 'build', 'export', 'lost-image']) {
+  for (const fault of ['none', 'missing', 'wrong-test', 'build', 'export', 'lost-image', 'not-started']) {
     const work = mkdtempSync(join(tmpdir(), 'meshgram-test-report-'));
     mkdirSync(join(work, 'artifacts'));
     writeFileSync(join(work, 'selection.json'), '{}');
+    const notStarted = fault === 'not-started';
+    const faultIndex = notStarted ? 2 : 1;
     for (const [index, method] of requiredCases.entries()) {
-      const problem = index === 2 ? fault : 'none';
+      const problem = index === faultIndex ? fault : 'none';
       if (problem === 'missing') continue;
       const dir = join(work, method);
       mkdirSync(join(dir, 'raw-attachments'), { recursive: true });
+      if (problem === 'not-started') {
+        writeFileSync(join(dir, 'status.txt'), '65 0');
+        writeFileSync(join(dir, 'ui-test.log'), 'Timed out waiting for AX loaded notification\n');
+        continue;
+      }
       writeFileSync(join(dir, 'status.txt'), problem === 'build' ? '65 0' : problem === 'export' ? '0 1' : '0 0');
       writeFileSync(join(dir, 'ui-test.log'), successfulLog(problem === 'wrong-test' ? requiredCases[0] : method));
       writeFileSync(join(dir, 'raw-attachments', 'first.png'), png);
@@ -224,9 +240,9 @@ test('a successful simulator cannot hide a missing case, failed command or incom
     if (fault === 'missing') continue;
     const report = JSON.parse(readFileSync(join(work, 'artifacts/ui-summary.json'), 'utf8'));
     assert.equal(report.passed, fault === 'none', fault);
-    assert.equal(report.uiTestCases, 3);
-    assert.equal(report.uiFailures, 0);
+    assert.equal(report.uiTestCases, notStarted ? 2 : 3);
+    assert.equal(report.uiFailures, notStarted ? null : 0);
     assert.deepEqual(report.cases.map(c => c.method), requiredCases);
-    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, 2, fault === 'lost-image' ? 1 : 2]);
+    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, fault === 'lost-image' ? 1 : 2, notStarted ? 0 : 2]);
   }
 });

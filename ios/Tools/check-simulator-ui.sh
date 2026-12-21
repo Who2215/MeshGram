@@ -50,18 +50,31 @@ app="$work/DerivedData/Build/Products/Debug-iphonesimulator/MeshGram.app"
 codesign --verify --strict "$app"
 codesign -dv --verbose=2 "$app" 2> "$work/simulator-signature.log"
 grep -qx 'Signature=adhoc' "$work/simulator-signature.log"
-# Each method starts without a list or identity. Only its own simulator is disposable.
+valid_device() {
+  [[ "$1" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
+}
+discard() {
+  local device=$1
+  xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
+  xcrun simctl delete "$device" >/dev/null 2>&1 || true
+}
+# Finish first-boot setup once. Never install or launch MeshGram on the seed.
+seed=$(xcrun simctl create "MeshGram-UI-${GITHUB_RUN_ID:?}-seed" "$(cat "$work/type-id.txt")" "$(cat "$work/runtime-id.txt")")
+valid_device "$seed"
+trap 'discard "$seed"' EXIT
+xcrun simctl bootstatus "$seed" -b
+xcrun simctl shutdown "$seed"
+
+# Every method receives its own empty keychain and app container.
 run_case() (
   method=$1
   case_dir="$work/$method"
   mkdir "$case_dir"
-  device=$(xcrun simctl create "MeshGram-UI-${GITHUB_RUN_ID:?}-$method" "$(cat "$work/type-id.txt")" "$(cat "$work/runtime-id.txt")")
-  [[ "$device" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]
-  cleanup() {
-    xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
-    xcrun simctl delete "$device" >/dev/null 2>&1 || true
-  }
-  trap cleanup EXIT
+  device=$(xcrun simctl clone "$seed" "MeshGram-UI-$GITHUB_RUN_ID-$method")
+  valid_device "$device"
+  [[ "$device" != "$seed" ]]
+  trap 'discard "$device"' EXIT
+  mkdir "$work/used-$device"
   xcrun simctl boot "$device"
   xcrun simctl bootstatus "$device" -b
   test_status=0
