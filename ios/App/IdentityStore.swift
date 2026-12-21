@@ -9,10 +9,13 @@ enum IdentityStore {
         let encryption: Data
         let signing: Data
     }
-    static func loadOrCreate() throws -> LocalIdentity {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: "com.meshgram.ios.identity",
-                                    kSecAttrAccount as String: "identity-v1"]
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.meshgram.ios.identity",
+         kSecAttrAccount as String: "identity-v1"]
+    }
+
+    static func loadExisting() throws -> LocalIdentity? {
         var request = query
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -28,6 +31,11 @@ enum IdentityStore {
         }
         // Locked, corrupt, or inaccessible storage must never silently replace the identity.
         guard status == errSecItemNotFound else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        return nil
+    }
+
+    static func loadOrCreate() throws -> LocalIdentity {
+        if let existing = try loadExisting() { return existing }
         let identity = LocalIdentity()
         let stored = StoredIdentity(nodeId: identity.nodeId, encryption: identity.encryptionKey.rawRepresentation,
                                     signing: identity.signingKey.rawRepresentation)

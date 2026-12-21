@@ -2,6 +2,20 @@ import Combine
 import Foundation
 import MeshGramCore
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+private struct InvitationVersion: Equatable {
+    let token: String
+    let expiry: Int64
+
+    init(_ state: FriendState) {
+        token = state.inviteToken
+        expiry = state.inviteExpiresAtMs
+    }
+    var expires: Date { Date(timeIntervalSince1970: Double(expiry) / 1000) }
+    func isActive(at date: Date) -> Bool { !token.isEmpty && date < expires }
+}
 
 @MainActor
 final class FriendshipModel: ObservableObject {
@@ -121,6 +135,59 @@ final class FriendshipModel: ObservableObject {
             }
         }
     }
+
+    private func verifyInvitation(_ expected: InvitationVersion) throws -> LocalIdentity {
+        guard identityIsCurrent(), let owner = try IdentityStore.loadExisting(),
+              owner.nodeId == identity.nodeId, owner.publicFingerprint == identity.fingerprint else {
+            invalidate()
+            throw ConsentError.unauthorized
+        }
+        guard phase == .ready, let state, InvitationVersion(state) == expected,
+              repository?.state == state else { throw FriendStoreError.conflict }
+        return owner
+    }
+
+    fileprivate func checkBeforeCopy(_ expected: InvitationVersion) throws {
+        _ = try verifyInvitation(expected)
+        // A second writer may have consumed or revoked this code since it was issued.
+        do {
+            guard let repository, try repository.load() == state, identityIsCurrent() else {
+                throw FriendStoreError.conflict
+            }
+        } catch {
+            state = nil; phase = .unavailable
+            status = "Не удалось подтвердить актуальность приглашения. Повторите чтение списка."
+            throw error
+        }
+    }
+
+    fileprivate func confirmInvitation(_ expected: InvitationVersion, alias: String?) throws -> String? {
+        let owner = try verifyInvitation(expected)
+        guard let repository else { throw FriendStoreError.notLoaded }
+        do {
+            let code: String?
+            if let alias {
+                code = try repository.issueInviteCode(identity: owner, alias: alias, ownerConfirmed: true,
+                                                      now: Int64(Date().timeIntervalSince1970 * 1000))
+            } else {
+                guard !expected.token.isEmpty else { throw FriendStoreError.conflict }
+                _ = try repository.revokeInvite()
+                code = nil
+            }
+            guard identityIsCurrent() else { invalidate(); throw ConsentError.unauthorized }
+            guard let saved = repository.state else { throw FriendStoreError.readback }
+            state = saved
+            status = code == nil ? "Приглашение отозвано." : "Приглашение создано. Ничего не отправлено."
+            return code
+        } catch {
+            if repository.state == nil {
+                state = nil; phase = .unavailable
+                status = "Не удалось проверить сохранение приглашения. Повторите чтение списка."
+            }
+            throw error
+        }
+    }
+
     func initializeNew() {
         guard identityIsCurrent() else { invalidate(); return }
         guard phase == .needsInitialization, let repository, let parent else { return }
@@ -179,6 +246,7 @@ struct FriendshipPane: View {
         }
     }
     @State private var confirmation: Confirmation?
+    @State private var showingInvitation = false
     init(model: FriendshipModel) { self.model = model }
     var body: some View {
         Section("Дружба") {
@@ -210,9 +278,15 @@ struct FriendshipPane: View {
             }
             Button("Повторить чтение списка") { model.reload() }
                 .disabled(model.phase == .reading).accessibilityIdentifier("friendship.reload")
+            if model.phase == .ready {
+                Button { showingInvitation = true } label: {
+                    Label("Приглашение в друзья", systemImage: "person.badge.plus")
+                }.accessibilityIdentifier("friendship.invite")
+            }
             Text("Подтверждённый ключ сам по себе не означает дружбу. Принятие и блокировка требуют вашего подтверждения и сохраняются только на этом iPhone. Ответы, отправка заявок и чат ещё не подключены.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        .sheet(isPresented: $showingInvitation) { InvitationForm(model: model) }
         .alert(confirmation?.title ?? "", isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
             switch action {
@@ -226,6 +300,154 @@ struct FriendshipPane: View {
             Button("Отмена", role: .cancel) {}
         } message: { action in
             Text(action.message)
+        }
+    }
+}
+
+@MainActor
+private struct InvitationForm: View {
+    private struct Action {
+        let version: InvitationVersion
+        let alias: String?
+        var title: String {
+            if alias == nil { return "Отозвать приглашение?" }
+            return version.token.isEmpty ? "Создать приглашение?" : "Заменить приглашение?"
+        }
+        var button: String {
+            if alias == nil { return "Отозвать" }
+            return version.token.isEmpty ? "Создать" : "Заменить"
+        }
+        var message: String {
+            guard let alias else { return "Прежний код больше не позволит подать заявку." }
+            let warning = version.token.isEmpty ? "" : "Прежний код перестанет действовать. "
+            return "\(warning)Получатель увидит имя «\(alias)» и открытые ключи. Для добавления в друзья понадобится ваше согласие."
+        }
+    }
+
+    private struct Issued {
+        let version: InvitationVersion
+        let code: String
+    }
+
+    @ObservedObject var model: FriendshipModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var alias = "Участник"
+    @State private var pending: Action?
+    @State private var issued: Issued?
+    @State private var notice = ""
+    @State private var now = Date()
+    private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private var version: InvitationVersion? { model.state.map(InvitationVersion.init) }
+    private var name: String { alias.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var validName: Bool {
+        !name.isEmpty && name.utf16.count <= 32 && !name.contains("|")
+            && name.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if model.phase == .ready, let version {
+                    Section {
+                        TextField("Ваше имя", text: $alias)
+                            .accessibilityIdentifier("invite.name")
+                        if !validName {
+                            Text("Введите короткое имя до 32 знаков без разделителя | и управляющих символов.")
+                                .font(.footnote)
+                        }
+                        Button(version.token.isEmpty ? "Создать приглашение" : "Заменить приглашение") {
+                            pending = Action(version: version, alias: name)
+                        }
+                        .disabled(!validName)
+                        .accessibilityIdentifier("invite.issue")
+                    } header: {
+                        Text("Имя для нового приглашения")
+                    } footer: {
+                        Text("Код действует сутки для одной заявки. Приложение не отправляет его автоматически.")
+                    }
+                    if !version.token.isEmpty {
+                        Section {
+                            if version.isActive(at: now) {
+                                Text("Действует до \(version.expires.formatted(date: .numeric, time: .shortened))")
+                                if let issued, issued.version == version, scenePhase == .active {
+                                    Button("Скопировать код") { copy(issued) }
+                                        .accessibilityIdentifier("invite.copy")
+                                    Text("Копия останется только на этом iPhone не более двух минут. Передайте её лично. После закрытия формы повторное копирование недоступно.")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                } else {
+                                    Text("Для повторного копирования создайте новое приглашение взамен прежнего.")
+                                }
+                            } else {
+                                Text("Срок действия приглашения истёк.")
+                            }
+                            Button("Отозвать приглашение", role: .destructive) {
+                                pending = Action(version: version, alias: nil)
+                            }.accessibilityIdentifier("invite.revoke")
+                        }
+                    }
+                    if !notice.isEmpty {
+                        Text(notice).accessibilityIdentifier("invite.notice")
+                    }
+                } else {
+                    Text(model.status)
+                }
+            }
+            .navigationTitle("Приглашение в друзья")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { dismiss() }.accessibilityIdentifier("invite.close")
+                }
+            }
+            .alert(pending?.title ?? "", isPresented: Binding(
+                get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { action in
+                Button(action.button, role: action.version.token.isEmpty ? nil : .destructive) { confirm(action) }
+                Button("Отмена", role: .cancel) {}
+            } message: { action in
+                Text(action.message)
+            }
+        }
+        .onReceive(clock) { time in
+            now = time
+            if let issued, !issued.version.isActive(at: time) { self.issued = nil; notice = "" }
+        }
+        .onChange(of: version) { current in
+            if let pending, pending.version != current { self.pending = nil }
+            if let issued, issued.version != current { self.issued = nil; notice = "" }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { pending = nil; issued = nil; dismiss() }
+        }
+        .onDisappear { pending = nil; issued = nil }
+    }
+
+    private func confirm(_ action: Action) {
+        guard scenePhase == .active else { return }
+        issued = nil
+        do {
+            if let code = try model.confirmInvitation(action.version, alias: action.alias), let version {
+                issued = Issued(version: version, code: code)
+            }
+            notice = model.status
+        } catch {
+            notice = "Не удалось подтвердить действие. Закройте форму и повторите чтение списка."
+        }
+    }
+
+    private func copy(_ item: Issued) {
+        guard scenePhase == .active, issued?.version == item.version else { return }
+        do {
+            try model.checkBeforeCopy(item.version)
+            let time = Date()
+            guard item.version.isActive(at: time) else { throw ConsentError.expired }
+            UIPasteboard.general.setItems([[UTType.plainText.identifier: item.code]], options: [
+                .localOnly: true, .expirationDate: min(item.version.expires, time.addingTimeInterval(120))
+            ])
+            notice = "Код скопирован. Ничего не отправлено."
+        } catch {
+            issued = nil
+            notice = "Код не скопирован. Проверьте срок действия и перечитайте список."
         }
     }
 }

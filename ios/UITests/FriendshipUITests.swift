@@ -66,5 +66,57 @@ final class FriendshipUITests: XCTestCase {
         attachment.name = "friendship-ready"
         attachment.lifetime = .keepAlways
         add(attachment)
+
+        let invite = app.buttons["friendship.invite"]
+        let issue = app.buttons["invite.issue"], copy = app.buttons["invite.copy"]
+        let revoke = app.buttons["invite.revoke"]
+        let create = app.alerts["Создать приглашение?"]
+        let replace = app.alerts["Заменить приглашение?"]
+        let cancel = app.alerts["Отозвать приглашение?"]
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(issue.waitForExistence(timeout: 5))
+        XCTAssertEqual(issue.label, "Создать приглашение")
+        issue.tap()
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.buttons["Отмена"].tap()
+        XCTAssertFalse(copy.exists)
+        XCTAssertFalse(revoke.exists)
+        issue.tap()
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.buttons["Создать"].tap()
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        XCTAssertEqual(copy.label, "Скопировать код")
+        XCTAssertEqual(issue.label, "Заменить приглашение")
+        let invitation = XCTAttachment(screenshot: app.screenshot())
+        invitation.name = "friendship-invite"
+        invitation.lifetime = .keepAlways
+        add(invitation)
+        issue.tap()
+        XCTAssertTrue(replace.waitForExistence(timeout: 5))
+        replace.buttons["Отмена"].tap()
+        XCTAssertTrue(copy.exists)
+        app.buttons["invite.close"].tap()
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(revoke.waitForExistence(timeout: 5))
+        XCTAssertFalse(copy.exists)
+        issue.tap()
+        XCTAssertTrue(replace.waitForExistence(timeout: 5))
+        replace.buttons["Заменить"].tap()
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        copy.tap()
+        XCTAssertEqual(app.staticTexts["invite.notice"].label, "Код скопирован. Ничего не отправлено.")
+        revoke.tap()
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.buttons["Отмена"].tap()
+        XCTAssertTrue(copy.exists)
+        revoke.tap()
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.buttons["Отозвать"].tap()
+        XCTAssertEqual(issue.label, "Создать приглашение")
+        XCTAssertFalse(copy.exists)
+        XCTAssertFalse(revoke.exists)
+        XCTAssertEqual(app.staticTexts["invite.notice"].label, "Приглашение отозвано.")
     }
 }
