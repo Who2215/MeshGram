@@ -341,9 +341,17 @@ private struct InvitationForm: View {
     private let clock = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     private var version: InvitationVersion? { model.state.map(InvitationVersion.init) }
     private var name: String { alias.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var validName: Bool {
-        !name.isEmpty && name.utf16.count <= 32 && !name.contains("|")
-            && name.rangeOfCharacter(from: .controlCharacters) == nil
+    private var nameError: String? {
+        let value = name
+        if value.isEmpty { return "Введите имя для приглашения." }
+        if value.contains("|") { return "Уберите символ | из имени." }
+        if value.rangeOfCharacter(from: .controlCharacters) != nil {
+            return "Уберите из имени невидимые управляющие символы."
+        }
+        if value.utf16.count > 32 {
+            return "Сократите имя до 32 знаков. Некоторые символы занимают несколько позиций."
+        }
+        return nil
     }
 
     var body: some View {
@@ -351,16 +359,31 @@ private struct InvitationForm: View {
             Form {
                 if model.phase == .ready, let version {
                     Section {
-                        TextField("Ваше имя", text: $alias)
-                            .accessibilityIdentifier("invite.name")
-                        if !validName {
-                            Text("Введите короткое имя до 32 знаков без разделителя | и управляющих символов.")
-                                .font(.footnote)
+                        HStack {
+                            TextField("Ваше имя", text: $alias)
+                                .autocorrectionDisabled()
+                                .accessibilityIdentifier("invite.name")
+                            if !alias.isEmpty {
+                                Button { alias = "" } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Очистить имя")
+                                .accessibilityIdentifier("invite.clearName")
+                            }
+                        }
+                        if let nameError {
+                            Text(nameError)
+                                .font(.footnote).foregroundStyle(.orange)
+                                .accessibilityIdentifier("invite.nameError")
                         }
                         Button(version.token.isEmpty ? "Создать приглашение" : "Заменить приглашение") {
+                            guard nameError == nil else { return }
                             pending = Action(version: version, alias: name)
                         }
-                        .disabled(!validName)
+                        .disabled(nameError != nil)
                         .accessibilityIdentifier("invite.issue")
                     } header: {
                         Text("Имя для нового приглашения")

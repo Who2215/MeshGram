@@ -4,6 +4,18 @@ final class FriendshipUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
     @MainActor
+    private func requireInvalidName(_ message: String, in app: XCUIApplication) {
+        let error = app.staticTexts["invite.nameError"]
+        XCTAssertTrue(error.waitForExistence(timeout: 5))
+        XCTAssertEqual(error.label, message)
+        let issue = app.buttons["invite.issue"]
+        XCTAssertTrue(issue.exists)
+        XCTAssertFalse(issue.isEnabled)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertFalse(app.buttons["invite.copy"].exists)
+    }
+
+    @MainActor
     private func returnFromHome(_ app: XCUIApplication) {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
@@ -97,6 +109,30 @@ final class FriendshipUITests: XCTestCase {
             return
         }
         XCTAssertEqual(issue.label, "Создать приглашение")
+        let name = app.textFields["invite.name"]
+        let clearName = app.buttons["invite.clearName"]
+        XCTAssertEqual(clearName.label, "Очистить имя")
+        clearName.tap()
+        requireInvalidName("Введите имя для приглашения.", in: app)
+        XCTAssertFalse(revoke.exists)
+        let invalid = XCTAttachment(screenshot: app.screenshot())
+        invalid.name = "friendship-name-required"
+        invalid.lifetime = .keepAlways
+        add(invalid)
+        name.tap()
+        name.typeText(String(repeating: "1", count: 32))
+        XCTAssertTrue(issue.isEnabled)
+        XCTAssertFalse(app.staticTexts["invite.nameError"].exists)
+        name.typeText("2")
+        requireInvalidName("Сократите имя до 32 знаков. Некоторые символы занимают несколько позиций.", in: app)
+        XCTAssertFalse(revoke.exists)
+        app.buttons["invite.close"].tap()
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(issue.waitForExistence(timeout: 5))
+        XCTAssertTrue(issue.isEnabled)
+        XCTAssertEqual(issue.label, "Создать приглашение")
+        XCTAssertFalse(revoke.exists)
         issue.tap()
         XCTAssertTrue(create.waitForExistence(timeout: 5))
         create.buttons["Отмена"].tap()
@@ -120,6 +156,17 @@ final class FriendshipUITests: XCTestCase {
         reveal(invite, in: app)
         invite.tap()
         XCTAssertTrue(revoke.waitForExistence(timeout: 5))
+        XCTAssertFalse(copy.exists)
+        name.tap()
+        name.typeText("|")
+        requireInvalidName("Уберите символ | из имени.", in: app)
+        XCTAssertEqual(issue.label, "Заменить приглашение")
+        XCTAssertTrue(revoke.exists)
+        app.buttons["invite.close"].tap()
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(revoke.waitForExistence(timeout: 5))
+        XCTAssertTrue(issue.isEnabled)
         XCTAssertFalse(copy.exists)
         issue.tap()
         XCTAssertTrue(replace.waitForExistence(timeout: 5))
