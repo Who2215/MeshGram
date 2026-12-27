@@ -27,6 +27,8 @@ fileprivate protocol PreviewPeer {
 
 extension NearbyScanner: PreviewPeer {}
 
+private enum InviteRequestError: Error { case blocked }
+
 @MainActor
 final class FriendshipModel: ObservableObject {
     enum Phase: Equatable { case reading, needsInitialization, ready, unavailable }
@@ -191,7 +193,13 @@ final class FriendshipModel: ObservableObject {
         let pins = try ContactPins.load(from: ContactKeychainStore())
         let prompt = try FriendInviteRequestPrompt(code, identity: owner, pins: pins,
                                                    now: Int64(Date().timeIntervalSince1970 * 1000))
-        guard canRequest(prompt.preview) else { prompt.cancel(); throw FriendStoreError.conflict }
+        guard canRequest(prompt.preview) else {
+            prompt.cancel()
+            if state.records.contains(where: { $0.nodeId == prompt.preview.nodeId && $0.blocked }) {
+                throw InviteRequestError.blocked
+            }
+            throw FriendStoreError.conflict
+        }
         return prompt
     }
 
@@ -287,6 +295,7 @@ final class FriendshipModel: ObservableObject {
 @MainActor
 struct FriendshipPane: View {
     @ObservedObject private var model: FriendshipModel
+    @Environment(\.scenePhase) private var scenePhase
     let scanner: NearbyScanner
     private enum Confirmation: Identifiable {
         case setup, accept(FriendRecord), block(FriendRecord)
@@ -375,14 +384,24 @@ struct FriendshipPane: View {
             case .setup:
                 Button("Создать список") { model.initializeNew() }
             case .accept(let record):
-                Button("Принять локально") { model.applyOwnerAction(to: record, accepting: true) }
+                Button("Принять локально") {
+                    guard scenePhase == .active else { return }
+                    model.applyOwnerAction(to: record, accepting: true)
+                }
             case .block(let record):
-                Button("Заблокировать", role: .destructive) { model.applyOwnerAction(to: record, accepting: false) }
+                Button("Заблокировать", role: .destructive) {
+                    guard scenePhase == .active else { return }
+                    model.applyOwnerAction(to: record, accepting: false)
+                }
             }
             Button("Отмена", role: .cancel) {}
         } message: { action in
             Text(action.message)
         }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { confirmation = nil }
+        }
+        .onChange(of: model.phase) { _ in confirmation = nil }
     }
 }
 
@@ -412,10 +431,17 @@ private final class SimulatedPreviewPeer: PreviewPeer {
 
     static func pinnedInvite() throws -> String {
         let pins = try ContactPins.load(from: ContactKeychainStore())
-        guard pins.match(nodeId: sender.nodeId, fingerprint: sender.publicFingerprint) == .confirmed
-        else { throw ConsentError.unauthorized }
-        return try FriendInviteCodec.make(identity: sender, token: UUID().uuidString, alias: "Тестовый узел",
-                                          createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+        // Only a second synthetic invitation survives a test app relaunch, never the sender's keys.
+        let retry = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-retry.invite")
+        guard pins.match(nodeId: sender.nodeId, fingerprint: sender.publicFingerprint) == .confirmed else {
+            return try String(contentsOf: retry, encoding: .utf8)
+        }
+        func makeCode() throws -> String {
+            try FriendInviteCodec.make(identity: sender, token: UUID().uuidString, alias: "Тестовый узел",
+                                       createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))
+        }
+        try makeCode().write(to: retry, atomically: true, encoding: .utf8)
+        return try makeCode()
     }
 
     func opened(_ candidate: ContactConfirmationGate.Candidate) {
@@ -662,9 +688,12 @@ private struct InvitationPreviewForm: View {
             request = try model.requestPrompt(draft)
             editing = false
             showingRequest = true
+        } catch InviteRequestError.blocked {
+            clear()
+            self.error = "Этот контакт заблокирован на этом iPhone. Заявка не создана."
         } catch FriendStoreError.conflict {
             clear()
-            self.error = "Проверьте список: контакт уже добавлен, заблокирован или заявка уже существует."
+            self.error = "Проверьте список: контакт уже добавлен или заявка уже существует."
         } catch MeshProtocolError.untrustedPeer {
             clear()
             self.error = "Сначала проверьте код и сверьте ключи с отправителем."

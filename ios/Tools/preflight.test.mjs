@@ -203,7 +203,8 @@ test('only the simulator test build can offer a synthetic invitation peer', () =
   const source = read('App/FriendshipPane.swift');
   const normal = source.replace(/#if targetEnvironment\(simulator\) && MESHGRAM_UI_TESTS[\s\S]*?#endif/g, '');
   assert.match(source, /arguments\.contains\("-MeshGramTestPeer"\)/);
-  assert.doesNotMatch(normal, /SimulatedPreviewPeer|simulatedPeer|MeshGramTestPeer|fixture\.|MESHGRAM_UI_TESTS/);
+  assert.match(source, /fixture-retry\.invite/);
+  assert.doesNotMatch(normal, /SimulatedPreviewPeer|simulatedPeer|MeshGramTestPeer|fixture[.-]|MESHGRAM_UI_TESTS|temporaryDirectory/);
   assert.match(normal, /private var peer: any PreviewPeer \{\s*return scanner\s*\}/);
 });
 

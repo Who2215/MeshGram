@@ -17,11 +17,16 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
-    private func returnFromHome(_ app: XCUIApplication, closing button: String = "invite.close") {
+    private func cycleForeground(_ app: XCUIApplication) {
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10) || app.state == .runningBackgroundSuspended)
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+    }
+
+    @MainActor
+    private func returnFromHome(_ app: XCUIApplication, closing button: String = "invite.close") {
+        cycleForeground(app)
         let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
                                               object: app.buttons[button])
         XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed)
@@ -372,6 +377,56 @@ final class FriendshipUITests: XCTestCase {
         restored.name = "friendship-request-restored"
         restored.lifetime = .keepAlways
         add(restored)
+
+        let block = app.buttons.matching(NSPredicate(format: "label == %@", "Заблокировать на этом iPhone")).firstMatch
+        let decision = app.alerts["Заблокировать на этом iPhone?"]
+        let blocked = app.staticTexts.matching(NSPredicate(format: "label == %@", "Заблокирован")).firstMatch
+        @MainActor
+        func openBlock() {
+            XCTAssertTrue(pending.firstMatch.exists)
+            XCTAssertFalse(blocked.exists)
+            reveal(block, in: app)
+            block.tap()
+            XCTAssertTrue(decision.waitForExistence(timeout: 5))
+            let expected = NSPredicate(format: "label CONTAINS %@", fingerprint)
+            XCTAssertTrue(decision.staticTexts.matching(expected).firstMatch.exists)
+        }
+
+        openBlock()
+        decision.buttons["Отмена"].tap()
+        XCTAssertFalse(decision.exists)
+        openBlock()
+        cycleForeground(app)
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: decision)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+        openBlock()
+        decision.buttons["Заблокировать"].tap()
+        XCTAssertTrue(blocked.waitForExistence(timeout: 10))
+        XCTAssertFalse(pending.firstMatch.exists)
+        XCTAssertFalse(block.exists)
+
+        app.terminate(); app.launch()
+        requireStatus("список прочитан", in: app)
+        reveal(blocked, in: app)
+        XCTAssertFalse(pending.firstMatch.exists)
+        XCTAssertFalse(block.exists)
+        reveal(preview, in: app)
+        preview.tap()
+        XCTAssertTrue(prepare.waitForExistence(timeout: 10))
+        prepare.tap()
+        request.tap()
+        XCTAssertTrue(duplicate.waitForExistence(timeout: 5))
+        XCTAssertEqual(duplicate.label, "Этот контакт заблокирован на этом iPhone. Заявка не создана.")
+        XCTAssertFalse(alert.exists)
+        retry.tap()
+        prepare.tap()
+        verify.tap()
+        XCTAssertTrue(shown.waitForExistence(timeout: 5))
+        XCTAssertEqual(shown.label, fingerprint)
+        XCTAssertTrue(app.staticTexts["Ключи совпадают с сохранёнными."].exists)
+        app.buttons["preview.close"].tap()
+        reveal(blocked, in: app, towardTop: true)
+        XCTAssertFalse(pending.firstMatch.exists)
     }
 
     @MainActor
