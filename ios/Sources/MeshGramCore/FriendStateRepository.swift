@@ -130,6 +130,27 @@ public final class FriendStateRepository {
             peerDiscoverable: peerDiscoverable, nearby: nearby, inviteToken: inviteToken, requestId: requestId, now: now) }
     }
 
+    /// Record a local request only. An invitation is not a nearby observation or permission to send.
+    public func requestFromInvite(_ code: String, prompt: FriendInviteRequestPrompt, ownerConfirmed: Bool,
+                                  identity: LocalIdentity, contacts: any ContactPinStorage,
+                                  now: Int64) throws -> FriendState.Transition {
+        try prompt.consume(code, identity: identity, ownerConfirmed: ownerConfirmed, now: now)
+        let pins = try ContactPins.load(from: contacts)
+        let invitation = try FriendInviteCodec.parse(code, localNodeId: node, pins: pins, now: now)
+        guard let peer = pins.contacts.first(where: { $0.nodeId == invitation.originNodeId }),
+              peer.fingerprint == prompt.preview.fingerprint else { throw MeshProtocolError.untrustedPeer }
+
+        lock.lock(); defer { lock.unlock() }
+        let current = try checkedCurrent(identity: identity)
+        // An existing incoming request has its own acceptance flow and expiry.
+        if current.records.contains(where: { $0.nodeId == peer.nodeId && $0.incomingId != nil }) {
+            return FriendState.Transition(state: current, outcome: .rejected)
+        }
+        let result = try current.ownerRequest(peer: peer, localNodeId: node, peerAlias: invitation.alias,
+            peerDiscoverable: false, nearby: false, inviteToken: invitation.frameId, now: now)
+        return try commitTransition(result, basedOn: current)
+    }
+
     public func accept(peer: ConfirmedContact, now: Int64) throws -> FriendState.Transition {
         try mutate { try $0.ownerAccept(peer: peer, now: now) }
     }

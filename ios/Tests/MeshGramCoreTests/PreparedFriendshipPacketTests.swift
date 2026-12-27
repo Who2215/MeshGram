@@ -49,16 +49,34 @@ final class PreparedFriendshipPacketTests: XCTestCase {
             trustedNodeId: f.owner.nodeId, trustedFingerprint: f.owner.publicFingerprint, createdAtMs: now)
         return try AuthenticatedPayload.open(encrypted, identity: f.owner, pins: f.pins)
     }
-    private func signedInvite(_ f: Fixture) throws -> (FriendStateRepository, HelloPacket) {
+    private final class RequestPins: ContactPinStorage {
+        var records: [ConfirmedContact]
+        var reads = 0
+        var locked = false
+        init(_ f: Fixture) { records = f.pins.contacts }
+        func read() throws -> [ConfirmedContact] {
+            reads += 1
+            if locked { throw TestStoreFailure.injected }
+            return records
+        }
+        func add(_ contact: ConfirmedContact) throws -> ConfirmedContact {
+            XCTFail("Заявка не должна менять подтверждённые ключи")
+            throw TestStoreFailure.injected
+        }
+    }
+
+    private func signedInvite(_ f: Fixture) throws -> (FriendStateRepository, String) {
         let issuer = FriendStateRepository(keys: TestStateKeys(), blobs: TestStateBlobs(),
             localNodeId: f.remote.nodeId, ownFingerprint: f.remote.publicFingerprint)
         try issuer.initializeNew()
         let code = try issuer.issueInviteCode(identity: f.remote, alias: "Участник", ownerConfirmed: true, now: now)
-        let preview = try FriendInvitePreview(code, localNodeId: f.owner.nodeId,
-            localFingerprint: f.owner.publicFingerprint, pins: f.pins, now: now)
-        XCTAssertTrue(preview.matchesSavedKeys)
-        let invitation = try FriendInviteCodec.parse(code, localNodeId: f.owner.nodeId, pins: f.pins, now: now)
-        return (issuer, invitation)
+        return (issuer, code)
+    }
+
+    private func submit(_ f: Fixture, _ code: String, _ prompt: FriendInviteRequestPrompt, _ pins: RequestPins,
+                        confirmed: Bool = true, at time: Int64? = nil) throws -> FriendState.Transition {
+        try f.repo.requestFromInvite(code, prompt: prompt, ownerConfirmed: confirmed,
+                                    identity: f.owner, contacts: pins, now: time ?? now)
     }
 
     func testInviteAndNearbyRequestsCannotLiftPersistedBlock() throws {
@@ -67,7 +85,8 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         let blocked = try f.repo.block(f.remote.nodeId).state
         XCTAssertEqual(blocked.records.first?.blocked, true)
         let contact = try XCTUnwrap(f.pins.contacts.first)
-        let (_, invitation) = try signedInvite(f)
+        let (_, code) = try signedInvite(f)
+        let invitation = try FriendInviteCodec.parse(code, localNodeId: f.owner.nodeId, pins: f.pins, now: now)
         let writes = f.blobs.writes, ciphertext = f.blobs.value
         for nearby in [false, true] {
             let result = try f.repo.request(peer: contact, peerAlias: invitation.alias,
@@ -84,26 +103,167 @@ final class PreparedFriendshipPacketTests: XCTestCase {
 
     func testPinnedInvitationPreparesOnlyAPendingRequest() throws {
         let f = try fixture(intent: false, peerNode: "inviting-peer")
-        let (issuer, invitation) = try signedInvite(f)
+        let (issuer, code) = try signedInvite(f)
+        let prompt = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        let pins = RequestPins(f)
+        XCTAssertTrue(prompt.preview.matchesSavedKeys)
+        XCTAssertEqual(prompt.preview.alias, "Участник")
         XCTAssertThrowsError(try prepare(f))
-        let contact = try XCTUnwrap(f.pins.contacts.first)
-        let request = try f.repo.request(peer: contact, peerAlias: invitation.alias,
-            peerDiscoverable: false, nearby: false, inviteToken: invitation.frameId, requestId: requestId, now: now)
+        let request = try submit(f, code, prompt, pins)
         XCTAssertEqual(request.outcome, .changed)
-        XCTAssertFalse(request.state.isFriend(contact.nodeId, fingerprint: contact.fingerprint))
+        let pending = try XCTUnwrap(request.state.records.first)
+        let submittedId = try XCTUnwrap(pending.outgoingId)
+        XCTAssertEqual(pending.alias, prompt.preview.alias)
+        XCTAssertEqual(pending.nodeId, prompt.preview.nodeId)
+        XCTAssertFalse(pending.accepted)
+        XCTAssertThrowsError(try submit(f, code, prompt, pins))
+        XCTAssertEqual(pins.reads, 1)
         XCTAssertEqual(try f.repo.load(), request.state)
 
         // Use the independently verified greeting for encryption, not the invitation as a nearby observation.
         let prepared = try prepare(f)
-        XCTAssertEqual(issuer.state?.inviteToken, invitation.frameId)
+        XCTAssertEqual(issuer.state?.inviteToken, pending.outgoingInviteToken)
         let packet = try JSONDecoder().decode(SecureMessagePacket.self, from: prepared.wireData)
         let receipt = try issuer.receiveFriendship(packet, identity: f.remote,
             pins: ContactBook(contacts: [pin(f.owner)]), nearby: false, now: now)
         XCTAssertEqual(receipt.outcome, .changed)
         XCTAssertEqual(receipt.state.inviteToken, "")
-        XCTAssertEqual(receipt.state.records.first?.incomingId, requestId)
+        XCTAssertEqual(receipt.state.records.first?.incomingId, submittedId)
         XCTAssertEqual(receipt.state.records.first?.accepted, false)
         XCTAssertEqual(try issuer.load(), receipt.state)
+    }
+
+    func testInviteRequestRejectsReplacementWithIdenticalDisplayFields() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (issuer, code) = try signedInvite(f)
+        let other = try issuer.issueInviteCode(identity: f.remote, alias: "Участник", ownerConfirmed: true, now: now)
+        let prompt = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        let pins = RequestPins(f)
+        let replacement = try FriendInviteRequestPrompt(other, identity: f.owner, pins: f.pins, now: now)
+        XCTAssertEqual(prompt.preview.expiresAtMs, replacement.preview.expiresAtMs)
+        XCTAssertEqual(prompt.preview.fingerprint, replacement.preview.fingerprint)
+        XCTAssertEqual(prompt.preview.alias, replacement.preview.alias)
+        XCTAssertThrowsError(try submit(f, other, prompt, pins))
+        XCTAssertThrowsError(try submit(f, code, prompt, pins))
+        XCTAssertEqual(pins.reads, 0)
+        XCTAssertEqual(f.blobs.writes, 1)
+        XCTAssertEqual(try submit(f, other, replacement, pins).outcome, .changed)
+    }
+
+    func testInviteRequestCancelRefusalAndOwnerChangeConsumeDecision() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (_, code) = try signedInvite(f)
+        let pins = RequestPins(f)
+        let cancelled = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        let copy = cancelled
+        cancelled.cancel()
+        XCTAssertThrowsError(try submit(f, code, copy, pins))
+        let refused = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        XCTAssertThrowsError(try submit(f, code, refused, pins, confirmed: false))
+        XCTAssertThrowsError(try submit(f, code, refused, pins))
+        let other = LocalIdentity(nodeId: f.owner.nodeId)
+        let foreign = try FriendInviteRequestPrompt(code, identity: other, pins: f.pins, now: now)
+        XCTAssertThrowsError(try submit(f, code, foreign, pins))
+        XCTAssertEqual(pins.reads, 0)
+        XCTAssertEqual(f.blobs.writes, 1)
+    }
+
+    func testInviteRequestRequiresConfirmedKeysAtPreviewAndCommit() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (_, code) = try signedInvite(f)
+        XCTAssertThrowsError(try FriendInviteRequestPrompt(code, identity: f.owner, pins: ContactBook(), now: now))
+        let pins = RequestPins(f)
+        let changed = pin(LocalIdentity(nodeId: f.remote.nodeId))
+        let cases: [([ConfirmedContact], Bool)] = [([], false), ([changed], false), (f.pins.contacts, true)]
+        for (records, locked) in cases {
+            let prompt = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+            pins.records = records
+            pins.locked = locked
+            XCTAssertThrowsError(try submit(f, code, prompt, pins))
+            pins.records = f.pins.contacts
+            pins.locked = false
+            XCTAssertThrowsError(try submit(f, code, prompt, pins))
+        }
+        XCTAssertEqual(pins.reads, 3)
+        XCTAssertEqual(f.blobs.writes, 1)
+        XCTAssertEqual(f.repo.state?.records.count, 0)
+    }
+
+    func testInviteRequestExpiryIsExclusiveEvenForAnOpenPrompt() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (_, code) = try signedInvite(f)
+        let pins = RequestPins(f)
+        let expired = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        let end = expired.preview.expiresAtMs
+        XCTAssertThrowsError(try submit(f, code, expired, pins, at: end))
+        XCTAssertThrowsError(try submit(f, code, expired, pins, at: end - 1))
+        XCTAssertEqual(f.blobs.writes, 1)
+        let fresh = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        XCTAssertEqual(try submit(f, code, fresh, pins, at: end - 1).outcome, .changed)
+    }
+
+    func testInviteRequestCannotReplaceBlockOrIncomingDecisionAfterPreview() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (_, code) = try signedInvite(f)
+        let pins = RequestPins(f)
+        let first = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        let second = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        _ = try f.repo.setDiscoverable(true)
+        let received = try f.repo.receive(incoming(f), nearby: true, now: now)
+        XCTAssertEqual(received.outcome, .changed)
+        let writes = f.blobs.writes
+        XCTAssertEqual(try submit(f, code, first, pins, at: now + 1).outcome, .rejected)
+        XCTAssertEqual(f.repo.state, received.state)
+        XCTAssertEqual(f.blobs.writes, writes)
+        let blocked = try f.repo.block(f.remote.nodeId)
+        XCTAssertEqual(try submit(f, code, second, pins).outcome, .rejected)
+        XCTAssertEqual(f.blobs.writes, writes + 1)
+        XCTAssertEqual(try f.repo.load(), blocked.state)
+    }
+
+    func testInviteRequestDoesNotRetryAfterFailedStorageOrStaleSnapshot() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (_, code) = try signedInvite(f)
+        let pins = RequestPins(f)
+        let prompt = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        f.blobs.failBefore = true
+        XCTAssertThrowsError(try submit(f, code, prompt, pins))
+        XCTAssertNil(f.repo.state)
+        f.blobs.failBefore = false
+        try f.repo.load()
+        XCTAssertThrowsError(try submit(f, code, prompt, pins))
+        let next = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        let writer = FriendStateRepository(keys: f.keys, blobs: f.blobs,
+            localNodeId: f.owner.nodeId, ownFingerprint: f.owner.publicFingerprint)
+        try writer.load()
+        let changed = try writer.setDiscoverable(true)
+        XCTAssertThrowsError(try submit(f, code, next, pins))
+        XCTAssertNil(f.repo.state)
+        XCTAssertEqual(try f.repo.load(), changed.state)
+        XCTAssertEqual(f.blobs.writes, 2)
+    }
+
+    func testInviteRequestReadbackFailureRequiresReloadWithoutDuplicate() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (_, code) = try signedInvite(f)
+        let pins = RequestPins(f)
+        let prompt = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        let blobs = f.blobs
+        blobs.afterCommit = { [weak blobs] in
+            guard let blobs else { return }
+            blobs.failReadAt = blobs.reads + 1
+        }
+        XCTAssertThrowsError(try submit(f, code, prompt, pins))
+        XCTAssertNil(f.repo.state)
+        XCTAssertEqual(blobs.writes, 2)
+        blobs.afterCommit = nil
+        let restored = try f.repo.load()
+        XCTAssertNotNil(restored.records.first?.outgoingId)
+        XCTAssertThrowsError(try submit(f, code, prompt, pins))
+        let fresh = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+        XCTAssertEqual(try submit(f, code, fresh, pins).outcome, .ignored)
+        XCTAssertEqual(f.repo.state, restored)
+        XCTAssertEqual(blobs.writes, 2)
     }
 
     func testNoLoadedStateOrDurableIntentCannotProducePacketOrInitialize() throws {
