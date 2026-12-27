@@ -44,6 +44,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 xcodebuild -project "$root/MeshGram.xcodeproj" -scheme MeshGramUI \
   -destination 'generic/platform=iOS Simulator' -derivedDataPath "$work/DerivedData" \
   ARCHS="$MESHGRAM_UI_ARCH" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=YES \
+  SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) MESHGRAM_UI_TESTS' \
   CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
   build-for-testing 2>&1 | tee "$work/ui-build.log"
 app="$work/DerivedData/Build/Products/Debug-iphonesimulator/MeshGram.app"
@@ -107,5 +108,6 @@ run_case() (
 run_case testRussianInvitationLifecycleOnFreshSimulator
 run_case testRussianSetupCancelAndPersistenceOnFreshSimulator
 run_case testRussianInvitationPreviewOnFreshSimulator
+run_case testRussianKeyComparisonOnFreshSimulator
 node "$root/Tools/simulator-report.mjs"
 test -s "$work/artifacts/ui-summary.json"

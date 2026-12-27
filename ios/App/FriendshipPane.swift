@@ -18,6 +18,16 @@ private struct InvitationVersion: Equatable {
 }
 
 @MainActor
+fileprivate protocol PreviewPeer {
+    var publicIdentity: NearbyScanner.PublicIdentity? { get }
+    var contactsAvailable: Bool { get }
+    func confirmationCandidate(matching preview: FriendInvitePreview) -> ContactConfirmationGate.Candidate?
+    func confirmContact(_ candidate: ContactConfirmationGate.Candidate, matching preview: FriendInvitePreview?) -> Bool
+}
+
+extension NearbyScanner: PreviewPeer {}
+
+@MainActor
 final class FriendshipModel: ObservableObject {
     enum Phase: Equatable { case reading, needsInitialization, ready, unavailable }
     @Published private(set) var phase: Phase = .reading
@@ -177,7 +187,7 @@ final class FriendshipModel: ObservableObject {
     }
 
     fileprivate func confirmPreviewKeys(_ candidate: ContactConfirmationGate.Candidate,
-                                        preview: FriendInvitePreview, scanner: NearbyScanner) -> Bool {
+                                        preview: FriendInvitePreview, scanner: any PreviewPeer) -> Bool {
         guard let state, scanner.publicIdentity == identity, allowsKeyComparison(preview) else { return false }
         do {
             try verifyCurrentState(InvitationVersion(state))
@@ -339,6 +349,55 @@ struct FriendshipPane: View {
     }
 }
 
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+// Only the isolated UI runner supplies a synthetic peer. No code or keys come from launch arguments.
+@MainActor
+private final class SimulatedPreviewPeer: PreviewPeer {
+    private let sender = LocalIdentity()
+    private let scanner: NearbyScanner
+    private var gate = ContactConfirmationGate()
+    private var dropOnCompare = false
+    var publicIdentity: NearbyScanner.PublicIdentity? { scanner.publicIdentity }
+    var contactsAvailable: Bool { scanner.contactsAvailable }
+    private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    init(scanner: NearbyScanner) { self.scanner = scanner }
+
+    func connect(disconnect: Bool) throws -> String {
+        guard let owner = publicIdentity, try ContactPins.load(from: ContactKeychainStore()).contacts.isEmpty
+        else { throw ConsentError.unauthorized }
+        gate.invalidateAll()
+        let hello = try PacketCrypto.makeHello(identity: sender, createdAtMs: now)
+        try gate.observe(hello, peerId: UUID(), localNodeId: owner.nodeId, nowMs: now)
+        dropOnCompare = disconnect
+        return try FriendInviteCodec.make(identity: sender, token: UUID().uuidString, alias: "Тестовый узел", createdAtMs: now)
+    }
+
+    func opened(_ candidate: ContactConfirmationGate.Candidate) {
+        guard dropOnCompare else { return }
+        // An old disconnect must never invalidate a later connection.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            self?.gate.invalidate(candidate.peerId)
+        }
+    }
+
+    func confirmationCandidate(matching preview: FriendInvitePreview) -> ContactConfirmationGate.Candidate? {
+        guard let pins = try? ContactPins.load(from: ContactKeychainStore()) else { return nil }
+        return gate.candidate(matching: preview, pins: pins, nowMs: now)
+    }
+
+    func confirmContact(_ candidate: ContactConfirmationGate.Candidate, matching preview: FriendInvitePreview?) -> Bool {
+        guard let preview, confirmationCandidate(matching: preview) == candidate else { return false }
+        do {
+            _ = try ContactPins.confirm(candidate, gate: gate, storage: ContactKeychainStore(),
+                                        confirmedAtMs: now, matching: preview)
+            scanner.reloadContacts()
+            return scanner.contactsAvailable
+        } catch { return false }
+    }
+}
+#endif
+
 @MainActor
 private struct InvitationPreviewForm: View {
     @ObservedObject var model: FriendshipModel
@@ -349,6 +408,26 @@ private struct InvitationPreviewForm: View {
     @State private var result: FriendInvitePreview?
     @State private var comparison = ContactConfirmationGate.Comparison()
     @State private var showingComparison = false
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+    @State private var simulatedPeer: SimulatedPreviewPeer?
+
+    private func preparePeer(disconnect: Bool) {
+        let source = simulatedPeer ?? SimulatedPreviewPeer(scanner: scanner)
+        do {
+            draft = try source.connect(disconnect: disconnect)
+            simulatedPeer = source
+        } catch {
+            clear()
+            error = "Не удалось подготовить тестовый узел."
+        }
+    }
+#endif
+    private var peer: any PreviewPeer {
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+        if let simulatedPeer { return simulatedPeer }
+#endif
+        return scanner
+    }
     @State private var savedKeys = false
     @State private var error: String?
     @FocusState private var editing: Bool
@@ -382,18 +461,21 @@ private struct InvitationPreviewForm: View {
                         Text(verbatim: result.fingerprint).font(.system(.caption, design: .monospaced))
                             .accessibilityIdentifier("preview.fingerprint")
                         if !savedKeys && !result.matchesSavedKeys {
-                            if !model.allowsKeyComparison(result) || !scanner.contactsAvailable {
+                            if !model.allowsKeyComparison(result) || !peer.contactsAvailable {
                                 Text("Сверка недоступна. Проверьте состояние контакта и хранилища.")
-                            } else if let candidate = scanner.confirmationCandidate(matching: result) {
+                            } else if let candidate = peer.confirmationCandidate(matching: result) {
                                 Button("Сверить ключи рядом") {
                                     guard scenePhase == .active, model.allowsKeyComparison(result),
-                                          scanner.confirmationCandidate(matching: result) == candidate else {
+                                          peer.confirmationCandidate(matching: result) == candidate else {
                                         clear()
                                         error = "Данные устройства изменились или связь прервалась. Повторите сверку."
                                         return
                                     }
                                     comparison.begin(candidate)
                                     showingComparison = true
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+                                    simulatedPeer?.opened(candidate)
+#endif
                                 }
                                     .accessibilityIdentifier("preview.compareKeys")
                             } else {
@@ -423,6 +505,14 @@ private struct InvitationPreviewForm: View {
                         Button("Проверить код") { check() }
                             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .accessibilityIdentifier("preview.verify")
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+                        if ProcessInfo.processInfo.arguments.contains("-MeshGramTestPeer") {
+                            Button("Подготовить тестовое приглашение") { preparePeer(disconnect: false) }
+                                .accessibilityIdentifier("fixture.connect")
+                            Button("Подготовить разрыв связи") { preparePeer(disconnect: true) }
+                                .accessibilityIdentifier("fixture.disconnect")
+                        }
+#endif
                     } header: {
                         Text("Полученное приглашение")
                     } footer: {
@@ -450,8 +540,8 @@ private struct InvitationPreviewForm: View {
             Button("Данные совпадают, сохранить ключи") {
                 guard comparison.pending == prompt else { return }
                 guard scenePhase == .active, let result else { clear(); return }
-                if let candidate = comparison.take(prompt, current: scanner.confirmationCandidate(matching: result)),
-                   model.confirmPreviewKeys(candidate, preview: result, scanner: scanner) {
+                if let candidate = comparison.take(prompt, current: peer.confirmationCandidate(matching: result)),
+                   model.confirmPreviewKeys(candidate, preview: result, scanner: peer) {
                     savedKeys = true
                 } else {
                     clear()
@@ -468,7 +558,7 @@ private struct InvitationPreviewForm: View {
                 clear()
                 error = "Срок приглашения истёк."
             } else if let prompt = comparison.pending, let result,
-                      !model.allowsKeyComparison(result) || scanner.confirmationCandidate(matching: result) != prompt.candidate {
+                      !model.allowsKeyComparison(result) || peer.confirmationCandidate(matching: result) != prompt.candidate {
                 clear()
                 error = "Данные устройства изменились или связь прервалась. Повторите сверку."
             }

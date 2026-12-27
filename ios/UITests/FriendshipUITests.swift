@@ -45,9 +45,10 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
     }
     @MainActor
-    private func launchRussianApp() -> XCUIApplication {
+    private func launchRussianApp(testPeer: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(ru)", "-AppleLocale", "ru_RU"]
+        if testPeer { app.launchArguments.append("-MeshGramTestPeer") }
         app.launch()
         return app
     }
@@ -121,6 +122,8 @@ final class FriendshipUITests: XCTestCase {
         preview.tap()
         let field = app.secureTextFields["preview.code"], verify = app.buttons["preview.verify"]
         XCTAssertTrue(field.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["fixture.connect"].exists)
+        XCTAssertFalse(app.buttons["fixture.disconnect"].exists)
         XCTAssertTrue(verify.exists)
         XCTAssertFalse(verify.isEnabled)
         field.tap()
@@ -196,6 +199,74 @@ final class FriendshipUITests: XCTestCase {
         let reload = app.buttons["friendship.reload"]
         reveal(reload, in: app, towardTop: true)
         reload.tap()
+        requireStatus("список прочитан", in: app)
+        XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
+    }
+
+    @MainActor
+    func testRussianKeyComparisonOnFreshSimulator() throws {
+        let app = launchRussianApp(testPeer: true)
+        createList(in: app)
+        let preview = app.buttons["friendship.preview"]
+        reveal(preview, in: app)
+        preview.tap()
+        let verify = app.buttons["preview.verify"], compare = app.buttons["preview.compareKeys"]
+        let shown = app.staticTexts["preview.fingerprint"], retry = app.buttons["preview.retry"]
+        let alert = app.alerts["Сравните данные на двух телефонах"]
+        let save = alert.buttons["Данные совпадают, сохранить ключи"]
+        let saved = app.staticTexts["Ключи сохранены на этом iPhone."]
+        let disconnected = app.staticTexts["preview.error"]
+        var fingerprint = ""
+
+        for step in ["cancel", "disconnect", "save"] {
+            let prepare = app.buttons[step == "disconnect" ? "fixture.disconnect" : "fixture.connect"]
+            XCTAssertTrue(prepare.waitForExistence(timeout: 10))
+            XCTAssertFalse(verify.isEnabled)
+            prepare.tap()
+            XCTAssertTrue(verify.isEnabled)
+            verify.tap()
+            XCTAssertTrue(shown.waitForExistence(timeout: 10))
+            if fingerprint.isEmpty { fingerprint = shown.label }
+            XCTAssertEqual(fingerprint.count, 64)
+            XCTAssertEqual(shown.label, fingerprint)
+            XCTAssertFalse(saved.exists)
+            XCTAssertTrue(compare.waitForExistence(timeout: 5))
+            compare.tap()
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            if step == "disconnect" {
+                XCTAssertTrue(disconnected.waitForExistence(timeout: 20))
+                XCTAssertEqual(disconnected.label, "Данные устройства изменились или связь прервалась. Повторите сверку.")
+                XCTAssertFalse(alert.exists)
+                XCTAssertFalse(shown.exists)
+            } else if step == "cancel" {
+                XCTAssertTrue(save.exists)
+                let expected = NSPredicate(format: "label CONTAINS %@", fingerprint)
+                XCTAssertTrue(alert.staticTexts.matching(expected).firstMatch.exists)
+                let dialog = XCTAttachment(screenshot: app.screenshot())
+                dialog.name = "friendship-compare"
+                dialog.lifetime = .keepAlways
+                add(dialog)
+                alert.buttons["Отмена"].tap()
+                XCTAssertTrue(compare.waitForExistence(timeout: 5))
+                XCTAssertFalse(alert.exists)
+            } else {
+                save.tap()
+                XCTAssertTrue(saved.waitForExistence(timeout: 10))
+                XCTAssertFalse(compare.exists)
+                break
+            }
+            XCTAssertFalse(saved.exists)
+            retry.tap()
+        }
+
+        app.terminate(); app.launch()
+        let persisted = app.staticTexts.matching(NSPredicate(format: "label == %@", fingerprint)).firstMatch
+        reveal(persisted, in: app)
+        XCTAssertEqual(persisted.label, fingerprint)
+        let restored = XCTAttachment(screenshot: app.screenshot())
+        restored.name = "friendship-keys-restored"
+        restored.lifetime = .keepAlways
+        add(restored)
         requireStatus("список прочитан", in: app)
         XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
     }

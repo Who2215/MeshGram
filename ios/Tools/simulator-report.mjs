@@ -8,6 +8,7 @@ export const requiredCases = [
   'testRussianInvitationLifecycleOnFreshSimulator',
   'testRussianSetupCancelAndPersistenceOnFreshSimulator',
   'testRussianInvitationPreviewOnFreshSimulator',
+  'testRussianKeyComparisonOnFreshSimulator',
 ];
 
 export function checkLog(method, log) {
@@ -37,7 +38,7 @@ function collectScreenshots(dir, output, method, images) {
     if (stat.isDirectory()) {
       collectScreenshots(source, output, method, images);
     } else if (name.endsWith('.png')) {
-      assert.ok(stat.isFile() && stat.size <= 12 * 1024 ** 2 && images.length < 6);
+      assert.ok(stat.isFile() && stat.size <= 12 * 1024 ** 2 && images.length < 2 * requiredCases.length);
       const data = readFileSync(source);
       assert.ok(data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')));
       const target = 'friendship-ui-0' + (images.length + 1) + '.png';
@@ -69,7 +70,7 @@ export function buildReport(work, commit) {
     exportExitCode: Math.max(...cases.map(c => c.exportExitCode)),
     uiTestCases: cases.reduce((total, c) => total + c.executed, 0),
     uiFailures: cases.some(c => c.failures === null) ? null : cases.reduce((total, c) => total + c.failures, 0),
-    passed: casePassed && cases.every(c => c.exitCode === 0 && c.exportExitCode === 0 && c.screenshotCount >= 2),
+    passed: casePassed && cases.every(c => c.exitCode === 0 && c.exportExitCode === 0 && c.screenshotCount === 2),
     ownerDevicesUsed: false, ownerCredentialsUsed: false, fullResultUploaded: false,
   };
 }
