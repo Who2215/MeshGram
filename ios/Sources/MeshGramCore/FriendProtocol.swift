@@ -68,6 +68,12 @@ public struct FriendRecord: Codable, Equatable, Sendable {
     public fileprivate(set) var accepted: Bool
     public fileprivate(set) var blocked: Bool
     public fileprivate(set) var updatedAtMs: Int64
+
+    // Only a stand-alone outgoing invitation request can be removed as a whole.
+    public var canCancelLocalRequest: Bool {
+        outgoingId != nil && !outgoingInviteToken.isEmpty && incomingId == nil && !accepted && !blocked
+    }
+
     public init(nodeId: String, fingerprint: String, alias: String, avatarData: String = "",
                 outgoingId: String? = nil, outgoingInviteToken: String = "", incomingId: String? = nil,
                 accepted: Bool = false, blocked: Bool = false, updatedAtMs: Int64 = 0) throws {
@@ -200,6 +206,15 @@ public struct FriendState: Codable, Equatable, Sendable {
         var next = self; next.records[index].accepted = true
         return Transition(state: next, outcome: .changed)
     }
+    func ownerCancelLocalRequest(_ expected: FriendRecord) -> Transition {
+        guard expected.canCancelLocalRequest, let index = records.firstIndex(of: expected) else {
+            return result(.rejected)
+        }
+        var next = self
+        next.records.remove(at: index)
+        return Transition(state: next, outcome: .changed)
+    }
+
     public func ownerBlock(_ nodeId: String) -> Transition {
         guard let index = records.firstIndex(where: { $0.nodeId == nodeId }) else { return result(.ignored) }
         var next = self; next.records[index].blocked = true; next.records[index].accepted = false

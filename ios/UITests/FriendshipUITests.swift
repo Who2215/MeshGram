@@ -368,6 +368,42 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertFalse(alert.exists)
         app.buttons["preview.close"].tap()
 
+        let cancelRequest = app.buttons.matching(NSPredicate(format: "label == %@", "Отменить заявку")).firstMatch
+        let cancellation = app.alerts["Отменить неотправленную заявку?"]
+        @MainActor
+        func openCancellation() {
+            reveal(cancelRequest, in: app, towardTop: true)
+            cancelRequest.tap()
+            XCTAssertTrue(cancellation.waitForExistence(timeout: 5))
+            let expected = NSPredicate(format: "label CONTAINS %@", fingerprint)
+            XCTAssertTrue(cancellation.staticTexts.matching(expected).firstMatch.exists)
+        }
+
+        openCancellation()
+        cancellation.buttons["Оставить заявку"].tap()
+        XCTAssertFalse(cancellation.exists)
+        XCTAssertTrue(pending.firstMatch.exists)
+        openCancellation()
+        cycleForeground(app)
+        let abandoned = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: cancellation)
+        XCTAssertEqual(XCTWaiter.wait(for: [abandoned], timeout: 5), .completed)
+        XCTAssertTrue(pending.firstMatch.exists)
+        openCancellation()
+        cancellation.buttons["Отменить заявку"].tap()
+        let empty = app.staticTexts["Список друзей пока пуст"]
+        XCTAssertTrue(empty.waitForExistence(timeout: 10))
+        XCTAssertFalse(pending.firstMatch.exists)
+        let reload = app.buttons["friendship.reload"]
+        reveal(reload, in: app)
+        reload.tap()
+        reveal(empty, in: app, towardTop: true)
+        XCTAssertFalse(cancelRequest.exists)
+        reveal(preview, in: app)
+        preview.tap()
+        openRequest()
+        save.tap()
+        XCTAssertTrue(pending.firstMatch.waitForExistence(timeout: 10))
+
         app.terminate(); app.launch()
         requireStatus("список прочитан", in: app)
         reveal(pending.firstMatch, in: app)
@@ -403,6 +439,7 @@ final class FriendshipUITests: XCTestCase {
         decision.buttons["Заблокировать"].tap()
         XCTAssertTrue(blocked.waitForExistence(timeout: 10))
         XCTAssertFalse(pending.firstMatch.exists)
+        XCTAssertFalse(cancelRequest.exists)
         XCTAssertFalse(block.exists)
 
         app.terminate(); app.launch()

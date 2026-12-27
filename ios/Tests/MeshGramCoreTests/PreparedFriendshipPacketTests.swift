@@ -266,6 +266,108 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         XCTAssertEqual(blobs.writes, 2)
     }
 
+    func testCancelLocalRequestPreservesOtherContactsAndAllowsFreshRequest() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let other = pin(LocalIdentity(nodeId: "other"))
+        _ = try f.repo.request(peer: other, peerAlias: "Other", peerDiscoverable: false, nearby: false,
+            inviteToken: "other-invite", requestId: requestId, now: now)
+        let baseline = try f.repo.issueInvite(now: now).state
+        let (_, code) = try signedInvite(f)
+        let pins = RequestPins(f)
+        func request() throws -> FriendRecord {
+            let prompt = try FriendInviteRequestPrompt(code, identity: f.owner, pins: f.pins, now: now)
+            let saved = try submit(f, code, prompt, pins)
+            XCTAssertEqual(saved.outcome, .changed)
+            return try XCTUnwrap(saved.state.records.first { $0.nodeId == f.remote.nodeId })
+        }
+        let original = try request()
+        XCTAssertTrue(original.canCancelLocalRequest)
+        let cancelled = try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true)
+        XCTAssertEqual(cancelled.outcome, .changed)
+        XCTAssertEqual(try f.repo.load(), baseline)
+        XCTAssertThrowsError(try prepare(f))
+        let replacement = try request()
+        XCTAssertNotEqual(original.outgoingId, replacement.outgoingId)
+        let writes = f.blobs.writes
+        XCTAssertEqual(try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(f.blobs.writes, writes)
+        XCTAssertTrue(try f.repo.load().records.contains(replacement))
+        XCTAssertEqual(pins.records, f.pins.contacts)
+    }
+
+    func testCancelLocalRequestRequiresOwnerConfirmationAndExactRecord() throws {
+        let f = try fixture()
+        let original = try XCTUnwrap(f.repo.state?.records.first)
+        let writes = f.blobs.writes
+        XCTAssertThrowsError(try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: false))
+        let changedOwner = LocalIdentity(nodeId: f.owner.nodeId)
+        XCTAssertThrowsError(try f.repo.cancelLocalRequest(original, identity: changedOwner, ownerConfirmed: true))
+        let stale = try FriendRecord(nodeId: original.nodeId, fingerprint: original.fingerprint,
+            alias: original.alias, outgoingId: original.outgoingId, outgoingInviteToken: original.outgoingInviteToken,
+            updatedAtMs: original.updatedAtMs + 1)
+        XCTAssertEqual(try f.repo.cancelLocalRequest(stale, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(f.blobs.writes, writes)
+        XCTAssertEqual(try f.repo.load().records, [original])
+    }
+
+    func testCancelLocalRequestDoesNotRemoveIncomingAcceptedOrBlockedRecords() throws {
+        let f = try fixture()
+        let old = try XCTUnwrap(f.repo.state?.records.first)
+        let crossed = try f.repo.receive(incoming(f), nearby: false, now: now)
+        XCTAssertEqual(crossed.outcome, .changed)
+        func requireRetained(_ state: FriendState) throws {
+            let current = try XCTUnwrap(state.records.first)
+            XCTAssertFalse(current.canCancelLocalRequest)
+            let writes = f.blobs.writes
+            for record in [old, current] {
+                XCTAssertEqual(try f.repo.cancelLocalRequest(record, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+            }
+            XCTAssertEqual(f.blobs.writes, writes)
+            XCTAssertEqual(try f.repo.load(), state)
+        }
+        try requireRetained(crossed.state)
+        let accepted = try f.repo.accept(peer: pin(f.remote), now: now)
+        XCTAssertEqual(accepted.outcome, .changed)
+        try requireRetained(accepted.state)
+        try requireRetained(f.repo.block(f.remote.nodeId).state)
+    }
+
+    func testCancelLocalRequestRejectsConcurrentWriteAndFailedCommit() throws {
+        let f = try fixture()
+        let old = try XCTUnwrap(f.repo.state?.records.first)
+        f.blobs.failBefore = true
+        XCTAssertThrowsError(try f.repo.cancelLocalRequest(old, identity: f.owner, ownerConfirmed: true))
+        XCTAssertNil(f.repo.state)
+        f.blobs.failBefore = false
+        XCTAssertEqual(try f.repo.load().records, [old])
+        let writer = FriendStateRepository(keys: f.keys, blobs: f.blobs,
+            localNodeId: f.owner.nodeId, ownFingerprint: f.owner.publicFingerprint)
+        try writer.load()
+        let blocked = try writer.block(f.remote.nodeId)
+        let writes = f.blobs.writes
+        XCTAssertThrowsError(try f.repo.cancelLocalRequest(old, identity: f.owner, ownerConfirmed: true))
+        XCTAssertNil(f.repo.state)
+        XCTAssertEqual(f.blobs.writes, writes)
+        XCTAssertEqual(try f.repo.load(), blocked.state)
+    }
+
+    func testCancelLocalRequestRequiresReadbackAndDoesNotRepeat() throws {
+        let f = try fixture()
+        let original = try XCTUnwrap(f.repo.state?.records.first)
+        let blobs = f.blobs
+        blobs.afterCommit = { [weak blobs] in
+            guard let blobs else { return }
+            blobs.failReadAt = blobs.reads + 1
+        }
+        XCTAssertThrowsError(try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true))
+        XCTAssertNil(f.repo.state)
+        blobs.afterCommit = nil
+        XCTAssertTrue(try f.repo.load().records.isEmpty)
+        let writes = blobs.writes
+        XCTAssertEqual(try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(blobs.writes, writes)
+    }
+
     func testNoLoadedStateOrDurableIntentCannotProducePacketOrInitialize() throws {
         let f = try fixture(intent: false), untouched = FriendStateRepository(keys: TestStateKeys(), blobs: TestStateBlobs(),
             localNodeId: f.owner.nodeId, ownFingerprint: f.owner.publicFingerprint)

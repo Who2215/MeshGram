@@ -101,7 +101,9 @@ final class FriendshipModel: ObservableObject {
             }
         }
     }
-    func applyOwnerAction(to snapshot: FriendRecord, accepting: Bool) {
+    enum OwnerAction { case accept, block, cancelRequest }
+
+    func applyOwnerAction(to snapshot: FriendRecord, action: OwnerAction) {
         guard identityIsCurrent() else { invalidate(); return }
         guard phase == .ready, let repository,
               state?.records.first(where: { $0.nodeId == snapshot.nodeId }) == snapshot,
@@ -112,7 +114,9 @@ final class FriendshipModel: ObservableObject {
         }
         do {
             let result: FriendState.Transition
-            if accepting {
+            let success: String
+            switch action {
+            case .accept:
                 guard snapshot.incomingId != nil, !snapshot.accepted else {
                     status = "Входящая заявка уже недоступна. Список не изменён."; return
                 }
@@ -124,15 +128,21 @@ final class FriendshipModel: ObservableObject {
                 }
                 guard identityIsCurrent() else { invalidate(); return }
                 result = try repository.accept(peer: peer, now: Int64(Date().timeIntervalSince1970 * 1000))
-            } else {
+                success = "Согласие сохранено только на этом iPhone. Ответ собеседнику не отправлен."
+            case .block:
                 result = try repository.block(snapshot.nodeId)
+                success = "Блокировка сохранена на этом iPhone. Сообщение собеседнику не отправлялось."
+            case .cancelRequest:
+                guard let state else { return }
+                let owner = try verifyInvitation(InvitationVersion(state))
+                result = try repository.cancelLocalRequest(snapshot, identity: owner, ownerConfirmed: true)
+                success = "Заявка отменена. Контакт не заблокирован, ключи сохранены."
             }
             guard identityIsCurrent() else { invalidate(); return }
             switch result.outcome {
             case .changed:
                 state = result.state
-                status = accepting ? "Согласие сохранено только на этом iPhone. Ответ собеседнику не отправлен."
-                    : "Блокировка сохранена на этом iPhone. Сообщение собеседнику не отправлялось."
+                status = success
             case .ignored:
                 status = "Действие не изменило список. Ничего не отправлялось."
             case .rejected:
@@ -298,12 +308,13 @@ struct FriendshipPane: View {
     @Environment(\.scenePhase) private var scenePhase
     let scanner: NearbyScanner
     private enum Confirmation: Identifiable {
-        case setup, accept(FriendRecord), block(FriendRecord)
+        case setup, accept(FriendRecord), block(FriendRecord), cancelRequest(FriendRecord)
         var id: String {
             switch self {
             case .setup: return "setup"
             case .accept(let record): return "accept|" + record.nodeId + "|" + record.fingerprint
             case .block(let record): return "block|" + record.nodeId + "|" + record.fingerprint
+            case .cancelRequest(let record): return "cancel|" + record.nodeId + "|" + (record.outgoingId ?? "")
             }
         }
         var title: String {
@@ -311,6 +322,7 @@ struct FriendshipPane: View {
             case .setup: return "Создать защищённый список друзей?"
             case .accept: return "Принять заявку на этом iPhone?"
             case .block: return "Заблокировать на этом iPhone?"
+            case .cancelRequest: return "Отменить неотправленную заявку?"
             }
         }
         var message: String {
@@ -319,6 +331,8 @@ struct FriendshipPane: View {
                 return "Будут созданы отдельный ключ хранения и пустой закрытый список. Прежние ключи идентичности и контактов не заменяются. Существующий список не будет сброшен."
             case .accept(let record):
                 return "\(record.alias)\n\(record.nodeId)\n\nОтпечаток: \(record.fingerprint)\n\nСогласие сохранится только здесь. Ответ собеседнику ещё не отправляется."
+            case .cancelRequest(let record):
+                return "\(record.alias)\n\(record.nodeId)\n\nОтпечаток: \(record.fingerprint)\n\nЗаявка исчезнет из списка. Контакт не будет заблокирован. Подтверждённые ключи останутся на этом iPhone."
             case .block(let record):
                 return "\(record.alias)\n\(record.nodeId)\n\nОтпечаток: \(record.fingerprint)\n\nЛокальные заявки будут отменены. Сообщение собеседнику не отправится. Разблокировка пока не подключена."
             }
@@ -355,10 +369,16 @@ struct FriendshipPane: View {
                                 Button("Принять заявку на этом iPhone") { confirmation = .accept(record) }
                                     .accessibilityIdentifier("friendship.accept")
                             }
+                            if record.canCancelLocalRequest {
+                                Button("Отменить заявку") { confirmation = .cancelRequest(record) }
+                                    .accessibilityIdentifier("friendship.cancelRequest")
+                            }
                             Button("Заблокировать на этом iPhone", role: .destructive) { confirmation = .block(record) }
                                 .accessibilityIdentifier("friendship.block")
                         }
-                    }.accessibilityIdentifier("friendship.record")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("friendship.record")
                 }
             }
             Button("Повторить чтение списка") { model.reload() }
@@ -386,15 +406,24 @@ struct FriendshipPane: View {
             case .accept(let record):
                 Button("Принять локально") {
                     guard scenePhase == .active else { return }
-                    model.applyOwnerAction(to: record, accepting: true)
+                    model.applyOwnerAction(to: record, action: .accept)
                 }
             case .block(let record):
                 Button("Заблокировать", role: .destructive) {
                     guard scenePhase == .active else { return }
-                    model.applyOwnerAction(to: record, accepting: false)
+                    model.applyOwnerAction(to: record, action: .block)
+                }
+            case .cancelRequest(let record):
+                Button("Отменить заявку", role: .destructive) {
+                    guard scenePhase == .active else { return }
+                    model.applyOwnerAction(to: record, action: .cancelRequest)
                 }
             }
-            Button("Отмена", role: .cancel) {}
+            if case .cancelRequest = action {
+                Button("Оставить заявку", role: .cancel) {}
+            } else {
+                Button("Отмена", role: .cancel) {}
+            }
         } message: { action in
             Text(action.message)
         }

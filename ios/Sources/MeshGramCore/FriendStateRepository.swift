@@ -151,6 +151,15 @@ public final class FriendStateRepository {
         return try commitTransition(result, basedOn: current)
     }
 
+    /// Cancel only the displayed local intent. This neither blocks the contact nor sends a withdrawal.
+    public func cancelLocalRequest(_ expected: FriendRecord, identity: LocalIdentity,
+                                   ownerConfirmed: Bool) throws -> FriendState.Transition {
+        guard ownerConfirmed else { throw ConsentError.unauthorized }
+        lock.lock(); defer { lock.unlock() }
+        let current = try checkedCurrent(identity: identity)
+        return try commitTransition(current.ownerCancelLocalRequest(expected), basedOn: current)
+    }
+
     public func accept(peer: ConfirmedContact, now: Int64) throws -> FriendState.Transition {
         try mutate { try $0.ownerAccept(peer: peer, now: now) }
     }
