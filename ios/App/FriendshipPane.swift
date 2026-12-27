@@ -418,7 +418,7 @@ private struct InvitationPreviewForm: View {
             simulatedPeer = source
         } catch {
             clear()
-            error = "Не удалось подготовить тестовый узел."
+            self.error = "Не удалось подготовить тестовый узел."
         }
     }
 #endif
