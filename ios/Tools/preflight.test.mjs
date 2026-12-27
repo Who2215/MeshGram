@@ -134,7 +134,15 @@ test('shared friendship model and secure callbacks remain identity/link bound wi
 test('local owner consent uses a confirmed snapshot, fresh pins and durable commands without sending', () => {
   const source = read('App/FriendshipPane.swift');
   const action = source.slice(source.indexOf('    func applyOwnerAction'), source.indexOf('    func initializeNew'));
-  for (const text of ['guard identityIsCurrent()', 'phase == .ready', 'state?.records.first', 'repository.state?.records.first', '== snapshot', '!snapshot.blocked', 'snapshot.incomingId != nil, !snapshot.accepted', 'ContactPins.load(from: ContactKeychainStore())', '$0.nodeId == snapshot.nodeId && $0.fingerprint == snapshot.fingerprint', 'repository.accept(peer:', 'repository.block(snapshot.nodeId)', 'case .changed:', 'repository.state == nil']) assert.ok(action.includes(text));
+  for (const text of ['guard identityIsCurrent()', 'phase == .ready', 'state?.records.first', 'repository.state?.records.first', '== snapshot', '!snapshot.blocked', 'snapshot.incomingId != nil, !snapshot.accepted', 'let owner = try verifiedOwner()', 'repository.accept(snapshot, identity: owner, contacts: ContactKeychainStore()', 'repository.block(snapshot, identity: owner, ownerConfirmed: true)', 'case .changed:', 'repository.state == nil']) assert.ok(action.includes(text), text);
+  const repo = read('Sources/MeshGramCore/FriendStateRepository.swift');
+  const consent = repo.slice(repo.indexOf('private func mutateDisplayedRecord'), repo.indexOf('public func prepareFriendship'));
+  for (const text of ['try checkedCurrent(identity: identity)', 'current.records.contains(expected)',
+    'ContactPins.load(from: contacts)', '$0.nodeId == expected.nodeId && $0.fingerprint == expected.fingerprint']) {
+    assert.ok(consent.includes(text), text);
+  }
+  assert.equal(consent.match(/try mutateDisplayedRecord\(expected, identity: identity\)/g)?.length, 2);
+  assert.doesNotMatch(repo, /public func (?:accept\(peer:|block\(_ nodeId:)/);
   assert.doesNotMatch(action, /initializeNew\(|createDirectory|writeValue|\.start\(|prepareFriendship|SecItemDelete|SecItemUpdate|removeItem/);
   assert.match(source, /case setup, accept\(FriendRecord\), block\(FriendRecord\)/);
   assert.match(source, /\.alert\(confirmation\?\.title \?\? "", isPresented: Binding\(/);

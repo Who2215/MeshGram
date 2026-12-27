@@ -160,11 +160,42 @@ public final class FriendStateRepository {
         return try commitTransition(current.ownerCancelLocalRequest(expected), basedOn: current)
     }
 
-    public func accept(peer: ConfirmedContact, now: Int64) throws -> FriendState.Transition {
+    // The screen can be stale even when the node and fingerprint still match.
+    private func mutateDisplayedRecord(_ expected: FriendRecord, identity: LocalIdentity,
+                                       _ transition: (FriendState) throws -> FriendState.Transition) throws -> FriendState.Transition {
+        lock.lock(); defer { lock.unlock() }
+        let current = try checkedCurrent(identity: identity)
+        guard !expected.blocked, current.records.contains(expected) else {
+            return FriendState.Transition(state: current, outcome: .rejected)
+        }
+        return try commitTransition(transition(current), basedOn: current)
+    }
+
+    public func accept(_ expected: FriendRecord, identity: LocalIdentity, contacts: any ContactPinStorage,
+                       ownerConfirmed: Bool, now: Int64) throws -> FriendState.Transition {
+        guard ownerConfirmed else { throw ConsentError.unauthorized }
+        // Read external contact storage before taking the state lock; then recheck the full record.
+        let pins = try ContactPins.load(from: contacts)
+        guard let peer = pins.contacts.first(where: {
+            $0.nodeId == expected.nodeId && $0.fingerprint == expected.fingerprint
+        }) else { throw MeshProtocolError.untrustedPeer }
+        return try mutateDisplayedRecord(expected, identity: identity) { current in
+            try current.ownerAccept(peer: peer, now: now)
+        }
+    }
+
+    public func block(_ expected: FriendRecord, identity: LocalIdentity,
+                      ownerConfirmed: Bool) throws -> FriendState.Transition {
+        guard ownerConfirmed else { throw ConsentError.unauthorized }
+        return try mutateDisplayedRecord(expected, identity: identity) { $0.ownerBlock(expected.nodeId) }
+    }
+
+    // Low-level transitions are not confirmation entry points for the app.
+    func accept(peer: ConfirmedContact, now: Int64) throws -> FriendState.Transition {
         try mutate { try $0.ownerAccept(peer: peer, now: now) }
     }
 
-    public func block(_ nodeId: String) throws -> FriendState.Transition {
+    func block(_ nodeId: String) throws -> FriendState.Transition {
         try mutate { $0.ownerBlock(nodeId) }
     }
 

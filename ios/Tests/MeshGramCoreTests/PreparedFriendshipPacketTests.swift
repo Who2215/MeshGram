@@ -53,10 +53,12 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         var records: [ConfirmedContact]
         var reads = 0
         var locked = false
+        var onRead: (() throws -> Void)?
         init(_ f: Fixture) { records = f.pins.contacts }
         func read() throws -> [ConfirmedContact] {
             reads += 1
             if locked { throw TestStoreFailure.injected }
+            try onRead?()
             return records
         }
         func add(_ contact: ConfirmedContact) throws -> ConfirmedContact {
@@ -366,6 +368,109 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         let writes = blobs.writes
         XCTAssertEqual(try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
         XCTAssertEqual(blobs.writes, writes)
+    }
+
+    private func pendingDecision(_ f: Fixture) throws -> FriendRecord {
+        let received = try f.repo.receive(incoming(f), nearby: false, now: now)
+        XCTAssertEqual(received.outcome, .changed)
+        return try XCTUnwrap(received.state.records.first)
+    }
+
+    func testDisplayedDecisionAcceptAndBlockRequireSeparateCurrentRecords() throws {
+        let f = try fixture()
+        let pending = try pendingDecision(f)
+        let pins = RequestPins(f)
+        let accepted = try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now)
+        XCTAssertEqual(accepted.outcome, .changed)
+        XCTAssertEqual(pins.reads, 1)
+        XCTAssertTrue(try f.repo.load().isFriend(pending.nodeId, fingerprint: pending.fingerprint))
+        let writes = f.blobs.writes
+        XCTAssertEqual(try f.repo.block(pending, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now).outcome, .rejected)
+        XCTAssertEqual(f.blobs.writes, writes)
+        let current = try XCTUnwrap(accepted.state.records.first)
+        let blocked = try f.repo.block(current, identity: f.owner, ownerConfirmed: true)
+        XCTAssertEqual(blocked.outcome, .changed)
+        XCTAssertEqual(try f.repo.load().records.first?.blocked, true)
+        XCTAssertEqual(try f.repo.block(current, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(f.blobs.writes, writes + 1)
+    }
+
+    func testDisplayedDecisionRejectsReplacementDuringPinRead() throws {
+        let f = try fixture()
+        let pending = try pendingDecision(f)
+        let original = try XCTUnwrap(f.repo.state)
+        let replacement = try FriendRecord(nodeId: pending.nodeId, fingerprint: pending.fingerprint,
+            alias: pending.alias, outgoingId: pending.outgoingId, outgoingInviteToken: pending.outgoingInviteToken,
+            incomingId: "replacement-request-id", updatedAtMs: pending.updatedAtMs)
+        let next = try FriendState(records: [replacement])
+        let writes = f.blobs.writes
+        let pins = RequestPins(f)
+        pins.onRead = { _ = try f.repo.save(next, basedOn: original) }
+        let result = try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now)
+        XCTAssertEqual(result.outcome, .rejected)
+        XCTAssertEqual(result.state, next)
+        XCTAssertEqual(try f.repo.block(pending, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(try f.repo.load(), next)
+        XCTAssertEqual(f.blobs.writes, writes + 1)
+    }
+
+    func testDisplayedDecisionNeedsConfirmationAndMatchingOwnerKeys() throws {
+        let f = try fixture()
+        let pending = try pendingDecision(f)
+        let wrongOwner = LocalIdentity(nodeId: f.owner.nodeId)
+        let pins = RequestPins(f)
+        let writes = f.blobs.writes
+        XCTAssertThrowsError(try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: false, now: now))
+        XCTAssertThrowsError(try f.repo.block(pending, identity: f.owner, ownerConfirmed: false))
+        XCTAssertEqual(pins.reads, 0)
+        XCTAssertThrowsError(try f.repo.accept(pending, identity: wrongOwner, contacts: pins, ownerConfirmed: true, now: now))
+        XCTAssertThrowsError(try f.repo.block(pending, identity: wrongOwner, ownerConfirmed: true))
+        XCTAssertEqual(f.repo.state?.records, [pending])
+        XCTAssertEqual(f.blobs.writes, writes)
+    }
+
+    func testDisplayedDecisionNeedsCurrentPinAndUnexpiredRequestOnlyForAcceptance() throws {
+        let f = try fixture()
+        let pending = try pendingDecision(f)
+        let pins = RequestPins(f)
+        let writes = f.blobs.writes
+        let expired = now + FriendState.requestLifetimeMs + 1
+        XCTAssertEqual(try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: expired).outcome, .rejected)
+        pins.records = []
+        XCTAssertThrowsError(try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now))
+        pins.records = [pin(LocalIdentity(nodeId: pending.nodeId))]
+        XCTAssertThrowsError(try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now))
+        pins.locked = true
+        XCTAssertThrowsError(try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now))
+        XCTAssertEqual(f.blobs.writes, writes)
+        XCTAssertEqual(try f.repo.block(pending, identity: f.owner, ownerConfirmed: true).outcome, .changed)
+        XCTAssertEqual(try f.repo.load().records.first?.blocked, true)
+    }
+
+    func testDisplayedDecisionDoesNotOverwriteExternalChangeOrPublishFailedReadback() throws {
+        let f = try fixture()
+        let pending = try pendingDecision(f)
+        let writer = FriendStateRepository(keys: f.keys, blobs: f.blobs,
+            localNodeId: f.owner.nodeId, ownFingerprint: f.owner.publicFingerprint)
+        try writer.load()
+        let changed = try writer.setDiscoverable(true)
+        let writes = f.blobs.writes
+        XCTAssertThrowsError(try f.repo.block(pending, identity: f.owner, ownerConfirmed: true))
+        XCTAssertNil(f.repo.state)
+        XCTAssertEqual(f.blobs.writes, writes)
+        XCTAssertEqual(try f.repo.load(), changed.state)
+        let blobs = f.blobs
+        blobs.afterCommit = { [weak blobs] in
+            guard let blobs else { return }
+            blobs.failReadAt = blobs.reads + 1
+        }
+        XCTAssertThrowsError(try f.repo.accept(pending, identity: f.owner, contacts: RequestPins(f), ownerConfirmed: true, now: now))
+        XCTAssertNil(f.repo.state)
+        blobs.afterCommit = nil
+        XCTAssertEqual(try f.repo.load().records.first?.accepted, true)
+        XCTAssertEqual(try f.repo.block(pending, identity: f.owner, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(blobs.writes, writes + 1)
     }
 
     func testNoLoadedStateOrDurableIntentCannotProducePacketOrInitialize() throws {

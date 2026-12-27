@@ -113,6 +113,7 @@ final class FriendshipModel: ObservableObject {
             return
         }
         do {
+            let owner = try verifiedOwner()
             let result: FriendState.Transition
             let success: String
             switch action {
@@ -120,21 +121,13 @@ final class FriendshipModel: ObservableObject {
                 guard snapshot.incomingId != nil, !snapshot.accepted else {
                     status = "Входящая заявка уже недоступна. Список не изменён."; return
                 }
-                let pins = try ContactPins.load(from: ContactKeychainStore())
-                guard let peer = pins.contacts.first(where: {
-                    $0.nodeId == snapshot.nodeId && $0.fingerprint == snapshot.fingerprint
-                }) else {
-                    status = "Подтверждённые ключи не совпали. Согласие не сохранено."; return
-                }
-                guard identityIsCurrent() else { invalidate(); return }
-                result = try repository.accept(peer: peer, now: Int64(Date().timeIntervalSince1970 * 1000))
+                result = try repository.accept(snapshot, identity: owner, contacts: ContactKeychainStore(),
+                                               ownerConfirmed: true, now: Int64(Date().timeIntervalSince1970 * 1000))
                 success = "Согласие сохранено только на этом iPhone. Ответ собеседнику не отправлен."
             case .block:
-                result = try repository.block(snapshot.nodeId)
+                result = try repository.block(snapshot, identity: owner, ownerConfirmed: true)
                 success = "Блокировка сохранена на этом iPhone. Сообщение собеседнику не отправлялось."
             case .cancelRequest:
-                guard let state else { return }
-                let owner = try verifyInvitation(InvitationVersion(state))
                 result = try repository.cancelLocalRequest(snapshot, identity: owner, ownerConfirmed: true)
                 success = "Заявка отменена. Контакт не заблокирован, ключи сохранены."
             }
@@ -146,26 +139,35 @@ final class FriendshipModel: ObservableObject {
             case .ignored:
                 status = "Действие не изменило список. Ничего не отправлялось."
             case .rejected:
+                state = result.state
                 status = "Действие отклонено: заявка изменилась или устарела. Ничего не отправлялось."
             }
+        } catch MeshProtocolError.untrustedPeer {
+            status = "Подтверждённые ключи не совпали. Согласие не сохранено."
         } catch {
+            guard phase == .ready else { return }
             if repository.state == nil {
                 state = nil; phase = .unavailable
-                status = "Защищённый список недоступен. Данные не сброшены; повторите чтение вручную."
+                status = "Не удалось проверить результат действия. Повторите чтение списка."
             } else {
                 status = "Действие не подтверждено. Прежние данные не сбрасываются."
             }
         }
     }
 
-    private func verifyInvitation(_ expected: InvitationVersion) throws -> LocalIdentity {
+    private func verifiedOwner() throws -> LocalIdentity {
         guard identityIsCurrent(), let owner = try IdentityStore.loadExisting(),
               owner.nodeId == identity.nodeId, owner.publicFingerprint == identity.fingerprint else {
             invalidate()
             throw ConsentError.unauthorized
         }
-        guard phase == .ready, let state, InvitationVersion(state) == expected,
-              repository?.state == state else { throw FriendStoreError.conflict }
+        guard phase == .ready, let state, repository?.state == state else { throw FriendStoreError.conflict }
+        return owner
+    }
+
+    private func verifyInvitation(_ expected: InvitationVersion) throws -> LocalIdentity {
+        let owner = try verifiedOwner()
+        guard let state, InvitationVersion(state) == expected else { throw FriendStoreError.conflict }
         return owner
     }
 
