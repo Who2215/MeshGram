@@ -164,7 +164,7 @@ test('UI smoke uses only a new CI simulator and exports bounded screenshots, nev
   assert.match(script, /codesign --verify --strict/);
   assert.match(script, /Signature=adhoc/);
   assert.doesNotMatch(script, /CODE_SIGNING_ALLOWED=NO|-allowProvisioningUpdates/);
-  assert.equal(new Set(requiredCases).size, 4);
+  assert.equal(new Set(requiredCases).size, 5);
   assert.deepEqual([...script.matchAll(/^run_case (\w+)/gm)].map(m => m[1]), requiredCases);
   assert.deepEqual([...ui.matchAll(/func (test\w+)\(/g)].map(m => m[1]).sort(), [...requiredCases].sort());
   assert.ok(script.includes('-only-testing:"MeshGramUITests/FriendshipUITests/$method"'));
@@ -231,7 +231,7 @@ test('a successful simulator cannot hide a missing case, failed command or incom
     mkdirSync(join(work, 'artifacts'));
     writeFileSync(join(work, 'selection.json'), '{}');
     const notStarted = fault === 'not-started';
-    const faultIndex = notStarted ? 2 : fault === 'build' ? 1 : 3;
+    const faultIndex = notStarted ? 2 : fault === 'build' ? 1 : requiredCases.length - 1;
     for (const [index, method] of requiredCases.entries()) {
       const problem = index === faultIndex ? fault : 'none';
       if (problem === 'missing') continue;
@@ -254,9 +254,12 @@ test('a successful simulator cannot hide a missing case, failed command or incom
     if (fault === 'missing') continue;
     const report = JSON.parse(readFileSync(join(work, 'artifacts/ui-summary.json'), 'utf8'));
     assert.equal(report.passed, fault === 'none', fault);
-    assert.equal(report.uiTestCases, notStarted ? 3 : 4);
+    assert.equal(report.uiTestCases, notStarted ? 4 : 5);
     assert.equal(report.uiFailures, notStarted ? null : 0);
     assert.deepEqual(report.cases.map(c => c.method), requiredCases);
-    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, 2, notStarted ? 0 : 2, fault === 'lost-image' ? 1 : 2]);
+    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, 2, notStarted ? 0 : 2, 2, fault === 'lost-image' ? 1 : 2]);
+    if (fault === 'none') {
+      assert.deepEqual(report.screenshots.slice(-2).map(s => s.name), ['friendship-ui-09.png', 'friendship-ui-10.png']);
+    }
   }
 });

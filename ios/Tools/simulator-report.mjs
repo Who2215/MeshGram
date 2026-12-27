@@ -9,6 +9,7 @@ export const requiredCases = [
   'testRussianSetupCancelAndPersistenceOnFreshSimulator',
   'testRussianInvitationPreviewOnFreshSimulator',
   'testRussianKeyComparisonOnFreshSimulator',
+  'testRussianLocalRequestOnFreshSimulator',
 ];
 
 export function checkLog(method, log) {
@@ -41,7 +42,7 @@ function collectScreenshots(dir, output, method, images) {
       assert.ok(stat.isFile() && stat.size <= 12 * 1024 ** 2 && images.length < 2 * requiredCases.length);
       const data = readFileSync(source);
       assert.ok(data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')));
-      const target = 'friendship-ui-0' + (images.length + 1) + '.png';
+      const target = 'friendship-ui-' + String(images.length + 1).padStart(2, '0') + '.png';
       writeFileSync(join(output, target), data, { flag: 'wx' });
       images.push({ name: target, method, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') });
     }

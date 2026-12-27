@@ -249,7 +249,7 @@ final class FriendshipUITests: XCTestCase {
         reveal(preview, in: app)
         preview.tap()
 
-        // A reopened sheet has its own test peer. Only compare attempts within that sheet.
+        // A reopened sheet needs a new observation, even with the same test keys.
         let fingerprint = openComparison()
         let dialog = XCTAttachment(screenshot: app.screenshot())
         dialog.name = "friendship-compare"
@@ -286,6 +286,92 @@ final class FriendshipUITests: XCTestCase {
         add(restored)
         requireStatus("список прочитан", in: app)
         XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
+    }
+
+    @MainActor
+    func testRussianLocalRequestOnFreshSimulator() throws {
+        let app = launchRussianApp(testPeer: true)
+        createList(in: app)
+        let preview = app.buttons["friendship.preview"]
+        reveal(preview, in: app)
+        preview.tap()
+        let connect = app.buttons["fixture.connect"], prepare = app.buttons["fixture.pinned"]
+        let verify = app.buttons["preview.verify"], request = app.buttons["preview.request"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 10))
+        XCTAssertFalse(request.exists)
+        connect.tap()
+        verify.tap()
+        let shown = app.staticTexts["preview.fingerprint"]
+        XCTAssertTrue(shown.waitForExistence(timeout: 10))
+        let fingerprint = shown.label
+        XCTAssertEqual(fingerprint.count, 64)
+        app.buttons["preview.compareKeys"].tap()
+        let comparison = app.alerts["Сравните данные на двух телефонах"]
+        XCTAssertTrue(comparison.waitForExistence(timeout: 5))
+        comparison.buttons["Данные совпадают, сохранить ключи"].tap()
+        XCTAssertTrue(app.staticTexts["Ключи сохранены на этом iPhone."].waitForExistence(timeout: 10))
+        let retry = app.buttons["preview.retry"]
+        reveal(retry, in: app)
+        retry.tap()
+
+        let alert = app.alerts["Сохранить заявку на этом iPhone?"]
+        let save = alert.buttons["Сохранить"]
+        @MainActor
+        func openRequest() {
+            XCTAssertTrue(prepare.waitForExistence(timeout: 10))
+            XCTAssertFalse(request.isEnabled)
+            XCTAssertFalse(verify.isEnabled)
+            prepare.tap()
+            XCTAssertTrue(request.isEnabled)
+            request.tap()
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            XCTAssertTrue(save.exists)
+            let expected = NSPredicate(format: "label CONTAINS %@", fingerprint)
+            XCTAssertTrue(alert.staticTexts.matching(expected).firstMatch.exists)
+        }
+
+        openRequest()
+        alert.buttons["Отмена"].tap()
+        XCTAssertFalse(alert.exists)
+        openRequest()
+        returnFromHome(app, closing: "preview.close")
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        reveal(app.staticTexts["Список друзей пока пуст"], in: app, towardTop: true)
+        reveal(preview, in: app)
+        preview.tap()
+        openRequest()
+        let dialog = XCTAttachment(screenshot: app.screenshot())
+        dialog.name = "friendship-request"
+        dialog.lifetime = .keepAlways
+        add(dialog)
+        save.tap()
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                              object: app.buttons["preview.close"])
+        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 10), .completed)
+        let pending = app.staticTexts.matching(NSPredicate(format: "label == %@", "Заявка не отправлена"))
+        reveal(pending.firstMatch, in: app, towardTop: true)
+        XCTAssertFalse(app.buttons["friendship.accept"].exists)
+
+        reveal(preview, in: app)
+        preview.tap()
+        XCTAssertTrue(prepare.waitForExistence(timeout: 10))
+        prepare.tap()
+        request.tap()
+        let duplicate = app.staticTexts["preview.error"]
+        XCTAssertTrue(duplicate.waitForExistence(timeout: 5))
+        XCTAssertTrue(duplicate.label.contains("заявка уже существует"))
+        XCTAssertFalse(alert.exists)
+        app.buttons["preview.close"].tap()
+
+        app.terminate(); app.launch()
+        requireStatus("список прочитан", in: app)
+        reveal(pending.firstMatch, in: app)
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertFalse(app.buttons["friendship.accept"].exists)
+        let restored = XCTAttachment(screenshot: app.screenshot())
+        restored.name = "friendship-request-restored"
+        restored.lifetime = .keepAlways
+        add(restored)
     }
 
     @MainActor

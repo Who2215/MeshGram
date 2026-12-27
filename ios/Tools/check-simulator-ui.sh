@@ -109,5 +109,6 @@ run_case testRussianInvitationLifecycleOnFreshSimulator
 run_case testRussianSetupCancelAndPersistenceOnFreshSimulator
 run_case testRussianInvitationPreviewOnFreshSimulator
 run_case testRussianKeyComparisonOnFreshSimulator
+run_case testRussianLocalRequestOnFreshSimulator
 node "$root/Tools/simulator-report.mjs"
 test -s "$work/artifacts/ui-summary.json"

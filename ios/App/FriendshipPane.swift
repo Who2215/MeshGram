@@ -179,6 +179,41 @@ final class FriendshipModel: ObservableObject {
                                        pins: pins, now: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
+    fileprivate func canRequest(_ preview: FriendInvitePreview) -> Bool {
+        guard phase == .ready, identityIsCurrent(), let state, repository?.state == state,
+              preview.matchesSavedKeys else { return false }
+        return !state.records.contains { $0.nodeId == preview.nodeId }
+    }
+
+    fileprivate func requestPrompt(_ code: String) throws -> FriendInviteRequestPrompt {
+        guard let state else { throw FriendStoreError.notLoaded }
+        let owner = try verifyInvitation(InvitationVersion(state))
+        let pins = try ContactPins.load(from: ContactKeychainStore())
+        let prompt = try FriendInviteRequestPrompt(code, identity: owner, pins: pins,
+                                                   now: Int64(Date().timeIntervalSince1970 * 1000))
+        guard canRequest(prompt.preview) else { prompt.cancel(); throw FriendStoreError.conflict }
+        return prompt
+    }
+
+    fileprivate func confirmRequest(_ prompt: FriendInviteRequestPrompt, code: String) throws {
+        guard canRequest(prompt.preview), let state, let repository else { throw FriendStoreError.conflict }
+        let owner = try verifyInvitation(InvitationVersion(state))
+        do {
+            let result = try repository.requestFromInvite(code, prompt: prompt, ownerConfirmed: true,
+                identity: owner, contacts: ContactKeychainStore(), now: Int64(Date().timeIntervalSince1970 * 1000))
+            guard identityIsCurrent() else { invalidate(); throw ConsentError.unauthorized }
+            guard result.outcome == .changed else { throw FriendStoreError.conflict }
+            self.state = result.state
+            status = "Заявка сохранена на этом iPhone. Она не отправлена."
+        } catch {
+            if repository.state == nil {
+                self.state = nil; phase = .unavailable
+                status = "Не удалось проверить сохранение заявки. Повторите чтение списка."
+            }
+            throw error
+        }
+    }
+
     fileprivate func allowsKeyComparison(_ preview: FriendInvitePreview) -> Bool {
         guard phase == .ready, identityIsCurrent(), let state, repository?.state == state else { return false }
         return !state.records.contains {
@@ -300,7 +335,9 @@ struct FriendshipPane: View {
                 ForEach(state.records, id: \.nodeId) { record in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(record.alias).font(.headline)
-                        Text(record.blocked ? "Заблокирован" : record.accepted ? "Друг" : "Ожидает подтверждения")
+                        Text(record.blocked ? "Заблокирован" : record.accepted ? "Друг" :
+                             record.incomingId != nil ? "Входящая заявка" :
+                             record.outgoingId != nil ? "Заявка не отправлена" : "Ожидает подтверждения")
                             .font(.caption).foregroundStyle(.secondary)
                         Text(record.nodeId).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                         Text(record.fingerprint).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
@@ -353,7 +390,7 @@ struct FriendshipPane: View {
 // Only the isolated UI runner supplies a synthetic peer. No code or keys come from launch arguments.
 @MainActor
 private final class SimulatedPreviewPeer: PreviewPeer {
-    private let sender = LocalIdentity()
+    private static let sender = LocalIdentity()
     private let scanner: NearbyScanner
     private var gate = ContactConfirmationGate()
     private var dropOnCompare = false
@@ -367,10 +404,18 @@ private final class SimulatedPreviewPeer: PreviewPeer {
         guard let owner = publicIdentity, try ContactPins.load(from: ContactKeychainStore()).contacts.isEmpty
         else { throw ConsentError.unauthorized }
         gate.invalidateAll()
-        let hello = try PacketCrypto.makeHello(identity: sender, createdAtMs: now)
+        let hello = try PacketCrypto.makeHello(identity: Self.sender, createdAtMs: now)
         try gate.observe(hello, peerId: UUID(), localNodeId: owner.nodeId, nowMs: now)
         dropOnCompare = disconnect
-        return try FriendInviteCodec.make(identity: sender, token: UUID().uuidString, alias: "Тестовый узел", createdAtMs: now)
+        return try FriendInviteCodec.make(identity: Self.sender, token: UUID().uuidString, alias: "Тестовый узел", createdAtMs: now)
+    }
+
+    static func pinnedInvite() throws -> String {
+        let pins = try ContactPins.load(from: ContactKeychainStore())
+        guard pins.match(nodeId: sender.nodeId, fingerprint: sender.publicFingerprint) == .confirmed
+        else { throw ConsentError.unauthorized }
+        return try FriendInviteCodec.make(identity: sender, token: UUID().uuidString, alias: "Тестовый узел",
+                                          createdAtMs: Int64(Date().timeIntervalSince1970 * 1000))
     }
 
     func opened(_ candidate: ContactConfirmationGate.Candidate) {
@@ -406,6 +451,8 @@ private struct InvitationPreviewForm: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
     @State private var result: FriendInvitePreview?
+    @State private var request: FriendInviteRequestPrompt?
+    @State private var showingRequest = false
     @State private var comparison = ContactConfirmationGate.Comparison()
     @State private var showingComparison = false
 #if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
@@ -436,7 +483,7 @@ private struct InvitationPreviewForm: View {
     private var input: Binding<String> {
         Binding(get: { draft }, set: { value in
             // A final keyboard update must not overwrite the result or restore the code.
-            guard error == nil, result == nil else { return }
+            guard error == nil, result == nil, request == nil else { return }
             guard value.utf8.count <= FriendInviteCodec.maximumInputBytes else {
                 draft = ""
                 error = "Код слишком длинный. Вставьте только приглашение."
@@ -490,6 +537,10 @@ private struct InvitationPreviewForm: View {
                         Text("Срок по коду: до \(expiry.formatted(date: .numeric, time: .shortened))")
                         Text("Без связи с отправителем нельзя узнать, отозван код или уже использован.")
                             .font(.footnote).foregroundStyle(.secondary)
+                        if savedKeys || result.matchesSavedKeys {
+                            Text("Чтобы подготовить заявку, нажмите «Проверить другой код» и вставьте приглашение ещё раз.")
+                                .font(.footnote)
+                        }
                     }
                 } else if let error {
                     Section("Проверка не пройдена") {
@@ -505,12 +556,24 @@ private struct InvitationPreviewForm: View {
                         Button("Проверить код") { check() }
                             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .accessibilityIdentifier("preview.verify")
+                        if scanner.contactsAvailable && !scanner.confirmedContacts.isEmpty {
+                            Button("Подготовить заявку") { beginRequest() }
+                                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .accessibilityIdentifier("preview.request")
+                        }
 #if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
                         if ProcessInfo.processInfo.arguments.contains("-MeshGramTestPeer") {
-                            Button("Подготовить тестовое приглашение") { preparePeer(disconnect: false) }
-                                .accessibilityIdentifier("fixture.connect")
-                            Button("Подготовить разрыв связи") { preparePeer(disconnect: true) }
-                                .accessibilityIdentifier("fixture.disconnect")
+                            if scanner.confirmedContacts.isEmpty {
+                                Button("Подготовить тестовое приглашение") { preparePeer(disconnect: false) }
+                                    .accessibilityIdentifier("fixture.connect")
+                                Button("Подготовить разрыв связи") { preparePeer(disconnect: true) }
+                                    .accessibilityIdentifier("fixture.disconnect")
+                            } else {
+                                Button("Подготовить проверенный код") {
+                                    do { draft = try SimulatedPreviewPeer.pinnedInvite() }
+                                    catch { clear(); self.error = "Тестовые ключи не совпадают." }
+                                }.accessibilityIdentifier("fixture.pinned")
+                            }
                         }
 #endif
                     } header: {
@@ -525,6 +588,24 @@ private struct InvitationPreviewForm: View {
                 }
                 Text("Просмотр не добавляет контакт, не подтверждает ключи и не отправляет заявку.")
                     .font(.footnote).foregroundStyle(.secondary)
+            }
+            .alert("Сохранить заявку на этом iPhone?", isPresented: $showingRequest, presenting: request) { prompt in
+                Button("Сохранить") {
+                    guard request === prompt else { return }
+                    guard scenePhase == .active else { clear(); return }
+                    do {
+                        try model.confirmRequest(prompt, code: draft)
+                        clear()
+                        dismiss()
+                    } catch {
+                        clear()
+                        self.error = "Не удалось подтвердить заявку. Проверьте список и код."
+                    }
+                }
+                Button("Отмена", role: .cancel) { if request === prompt { clear() } }
+            } message: { prompt in
+                let preview = prompt.preview
+                Text("\(preview.alias)\n\nИдентификатор: \(preview.nodeId)\n\nОтпечаток: \(preview.fingerprint)\n\nЗаявка останется на этом iPhone. Она не отправится и не добавит человека в друзья.")
             }
             .navigationTitle("Проверка приглашения")
             .navigationBarTitleDisplayMode(.inline)
@@ -554,9 +635,12 @@ private struct InvitationPreviewForm: View {
             Text("Идентификатор: \(candidate.nodeId)\n\nОтпечаток: \(candidate.fingerprint)\n\nСравните оба значения полностью. Ключи сохранятся только на этом iPhone. Заявка не отправится.")
         }
         .onReceive(clock) { time in
-            if let result, Int64(time.timeIntervalSince1970 * 1000) >= result.expiresAtMs {
+            if let preview = request?.preview ?? result, Int64(time.timeIntervalSince1970 * 1000) >= preview.expiresAtMs {
                 clear()
                 error = "Срок приглашения истёк."
+            } else if let request, !model.canRequest(request.preview) {
+                clear()
+                error = "Список изменился. Проверьте контакт ещё раз."
             } else if let prompt = comparison.pending, let result,
                       !model.allowsKeyComparison(result) || peer.confirmationCandidate(matching: result) != prompt.candidate {
                 clear()
@@ -572,8 +656,26 @@ private struct InvitationPreviewForm: View {
         .onDisappear { clear() }
     }
 
+    private func beginRequest() {
+        guard scenePhase == .active, model.phase == .ready, request == nil, result == nil, error == nil else { return }
+        do {
+            request = try model.requestPrompt(draft)
+            editing = false
+            showingRequest = true
+        } catch FriendStoreError.conflict {
+            clear()
+            self.error = "Проверьте список: контакт уже добавлен, заблокирован или заявка уже существует."
+        } catch MeshProtocolError.untrustedPeer {
+            clear()
+            self.error = "Сначала проверьте код и сверьте ключи с отправителем."
+        } catch {
+            clear()
+            self.error = "Не удалось подготовить заявку. Проверьте код и срок его действия."
+        }
+    }
+
     private func check() {
-        guard scenePhase == .active, model.phase == .ready else { clear(); return }
+        guard scenePhase == .active, model.phase == .ready, request == nil else { clear(); return }
         // Read the submitted value before focus changes can update the secure field.
         defer { draft = ""; editing = false }
         do {
@@ -589,6 +691,9 @@ private struct InvitationPreviewForm: View {
     }
 
     private func clear() {
+        request?.cancel()
+        request = nil
+        showingRequest = false
         editing = false
         draft = ""
         result = nil
