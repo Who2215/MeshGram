@@ -216,48 +216,65 @@ final class FriendshipUITests: XCTestCase {
         let save = alert.buttons["Данные совпадают, сохранить ключи"]
         let saved = app.staticTexts["Ключи сохранены на этом iPhone."]
         let disconnected = app.staticTexts["preview.error"]
-        var fingerprint = ""
 
-        for step in ["cancel", "disconnect", "save"] {
-            let prepare = app.buttons[step == "disconnect" ? "fixture.disconnect" : "fixture.connect"]
+        @MainActor
+        func openComparison(disconnect: Bool = false) -> String {
+            let prepare = app.buttons[disconnect ? "fixture.disconnect" : "fixture.connect"]
             XCTAssertTrue(prepare.waitForExistence(timeout: 10))
+            XCTAssertFalse(alert.exists)
+            XCTAssertFalse(shown.exists)
             XCTAssertFalse(verify.isEnabled)
             prepare.tap()
             XCTAssertTrue(verify.isEnabled)
             verify.tap()
             XCTAssertTrue(shown.waitForExistence(timeout: 10))
-            if fingerprint.isEmpty { fingerprint = shown.label }
+            let fingerprint = shown.label
             XCTAssertEqual(fingerprint.count, 64)
-            XCTAssertEqual(shown.label, fingerprint)
             XCTAssertFalse(saved.exists)
             XCTAssertTrue(compare.waitForExistence(timeout: 5))
             compare.tap()
             XCTAssertTrue(alert.waitForExistence(timeout: 5))
-            if step == "disconnect" {
-                XCTAssertTrue(disconnected.waitForExistence(timeout: 20))
-                XCTAssertEqual(disconnected.label, "Данные устройства изменились или связь прервалась. Повторите сверку.")
-                XCTAssertFalse(alert.exists)
-                XCTAssertFalse(shown.exists)
-            } else if step == "cancel" {
-                XCTAssertTrue(save.exists)
-                let expected = NSPredicate(format: "label CONTAINS %@", fingerprint)
-                XCTAssertTrue(alert.staticTexts.matching(expected).firstMatch.exists)
-                let dialog = XCTAttachment(screenshot: app.screenshot())
-                dialog.name = "friendship-compare"
-                dialog.lifetime = .keepAlways
-                add(dialog)
-                alert.buttons["Отмена"].tap()
-                XCTAssertTrue(compare.waitForExistence(timeout: 5))
-                XCTAssertFalse(alert.exists)
-            } else {
-                save.tap()
-                XCTAssertTrue(saved.waitForExistence(timeout: 10))
-                XCTAssertFalse(compare.exists)
-                break
-            }
-            XCTAssertFalse(saved.exists)
-            retry.tap()
+            XCTAssertTrue(save.exists)
+            let expected = NSPredicate(format: "label CONTAINS %@", fingerprint)
+            XCTAssertTrue(alert.staticTexts.matching(expected).firstMatch.exists)
+            return fingerprint
         }
+
+        _ = openComparison()
+        returnFromHome(app, closing: "preview.close")
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertFalse(shown.exists)
+        XCTAssertFalse(saved.exists)
+        reveal(app.staticTexts["Подтверждённых контактов пока нет"], in: app, towardTop: true)
+        reveal(preview, in: app)
+        preview.tap()
+
+        // A reopened sheet has its own test peer. Only compare attempts within that sheet.
+        let fingerprint = openComparison()
+        let dialog = XCTAttachment(screenshot: app.screenshot())
+        dialog.name = "friendship-compare"
+        dialog.lifetime = .keepAlways
+        add(dialog)
+        alert.buttons["Отмена"].tap()
+        XCTAssertTrue(compare.waitForExistence(timeout: 5))
+        XCTAssertFalse(alert.exists)
+        XCTAssertFalse(saved.exists)
+        retry.tap()
+
+        let interrupted = openComparison(disconnect: true)
+        XCTAssertEqual(interrupted, fingerprint)
+        XCTAssertTrue(disconnected.waitForExistence(timeout: 20))
+        XCTAssertEqual(disconnected.label, "Данные устройства изменились или связь прервалась. Повторите сверку.")
+        XCTAssertFalse(alert.exists)
+        XCTAssertFalse(shown.exists)
+        XCTAssertFalse(saved.exists)
+        retry.tap()
+
+        let confirmed = openComparison()
+        XCTAssertEqual(confirmed, fingerprint)
+        save.tap()
+        XCTAssertTrue(saved.waitForExistence(timeout: 10))
+        XCTAssertFalse(compare.exists)
 
         app.terminate(); app.launch()
         let persisted = app.staticTexts.matching(NSPredicate(format: "label == %@", fingerprint)).firstMatch
