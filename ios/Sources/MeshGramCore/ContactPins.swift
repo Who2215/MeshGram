@@ -136,15 +136,32 @@ public struct ContactConfirmationGate {
     public func candidate(matching preview: FriendInvitePreview, pins: ContactBook, nowMs: Int64) -> Candidate? {
         guard nowMs > 0, nowMs < preview.expiresAtMs, !preview.matchesSavedKeys,
               pins.match(nodeId: preview.nodeId, fingerprint: preview.fingerprint) == .unconfirmed else { return nil }
-        var match: Candidate?
+        return uniqueObservation(nodeId: preview.nodeId, fingerprint: preview.fingerprint, nowMs: nowMs)?.candidate
+    }
+
+    public func friendshipCandidate(for record: FriendRecord, pins: ContactBook, nowMs: Int64) -> Candidate? {
+        guard !record.blocked, pins.match(nodeId: record.nodeId, fingerprint: record.fingerprint) == .confirmed
+        else { return nil }
+        return uniqueObservation(nodeId: record.nodeId, fingerprint: record.fingerprint, nowMs: nowMs)?.candidate
+    }
+
+    // A second observation matching either identifier is a conflict, not a fallback route.
+    private func uniqueObservation(nodeId: String, fingerprint: String, nowMs: Int64) -> Observed? {
+        var match: Observed?
         for item in observed.values {
             let candidate = item.candidate
-            guard candidate.nodeId == preview.nodeId || candidate.fingerprint == preview.fingerprint else { continue }
-            guard match == nil, candidate.nodeId == preview.nodeId, candidate.fingerprint == preview.fingerprint,
+            guard candidate.nodeId == nodeId || candidate.fingerprint == fingerprint else { continue }
+            guard match == nil, candidate.nodeId == nodeId, candidate.fingerprint == fingerprint,
                   (try? checkFresh(item.hello, nowMs: nowMs)) != nil else { return nil }
-            match = candidate
+            match = item
         }
         return match
+    }
+
+    func friendshipHello(for candidate: Candidate, nowMs: Int64) throws -> HelloPacket {
+        guard let item = uniqueObservation(nodeId: candidate.nodeId, fingerprint: candidate.fingerprint, nowMs: nowMs),
+              item.candidate == candidate else { throw ContactPinError.staleConfirmation }
+        return item.hello
     }
 
     public mutating func invalidate(_ peerId: UUID) { observed.removeValue(forKey: peerId) }
@@ -157,7 +174,7 @@ public struct ContactConfirmationGate {
         guard nowMs > 0, hello.createdAtMs > 0, hello.hops == 0, !difference.overflow,
               (-Int64(900_000)...Int64(120_000)).contains(difference.partialValue) else { throw ContactPinError.staleConfirmation }
     }
-    func hello(for candidate: Candidate, nowMs: Int64) throws -> HelloPacket {
+    fileprivate func hello(for candidate: Candidate, nowMs: Int64) throws -> HelloPacket {
         guard let current = observed[candidate.peerId], current.candidate == candidate else {
             throw ContactPinError.staleConfirmation
         }

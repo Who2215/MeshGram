@@ -497,6 +497,95 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         XCTAssertEqual(blobs.writes, writes + 1)
     }
 
+    func testUniqueConnectionIgnoresUnrelatedDevicesAndRequiresCurrentPins() throws {
+        let f = try fixture(), link = try TestLink(f, now: now), record = try displayed(f)
+        let unrelated = try PacketCrypto.makeHello(identity: LocalIdentity(), createdAtMs: now)
+        try link.gate.observe(unrelated, peerId: UUID(), localNodeId: f.owner.nodeId, nowMs: now)
+        let changed = try ContactBook(contacts: [pin(LocalIdentity(nodeId: f.remote.nodeId))])
+        XCTAssertNil(link.gate.friendshipCandidate(for: record, pins: ContactBook(), nowMs: now))
+        XCTAssertNil(link.gate.friendshipCandidate(for: record, pins: changed, nowMs: now))
+        XCTAssertEqual(link.gate.friendshipCandidate(for: record, pins: f.pins, nowMs: now), link.candidate)
+        XCTAssertEqual(try decode(prepare(f, link: link), f).requestId, requestId)
+        let blocked = try f.repo.block(record, identity: f.owner, ownerConfirmed: true)
+        let saved = try XCTUnwrap(blocked.state.records.first)
+        XCTAssertNil(link.gate.friendshipCandidate(for: saved, pins: f.pins, nowMs: now))
+    }
+
+    func testUniqueConnectionRejectsDuplicateOrConflictingIdentityInEitherOrder() throws {
+        let f = try fixture(), record = try displayed(f), pins = RequestPins(f)
+        let sameKeys = LocalIdentity(encryptionKey: f.remote.encryptionKey, signingKey: f.remote.signingKey)
+        for conflict in [f.remote, LocalIdentity(nodeId: f.remote.nodeId), sameKeys] {
+            let other = try PacketCrypto.makeHello(identity: conflict, createdAtMs: now)
+            for otherFirst in [false, true] {
+                var gate = ContactConfirmationGate()
+                let peer = UUID(), second = UUID()
+                let observations = [(peer, f.hello), (second, other)]
+                for (id, hello) in otherFirst ? Array(observations.reversed()) : observations {
+                    try gate.observe(hello, peerId: id, localNodeId: f.owner.nodeId, nowMs: now)
+                }
+                let original = try XCTUnwrap(gate.candidate(for: peer))
+                XCTAssertNil(gate.friendshipCandidate(for: record, pins: f.pins, nowMs: now))
+                XCTAssertThrowsError(try f.repo.prepareFriendship(.request, expected: record, identity: f.owner,
+                    candidate: original, contacts: pins, ownAlias: alias, now: { self.now }, activeGate: { gate })) {
+                    XCTAssertEqual($0 as? ContactPinError, .staleConfirmation)
+                }
+                gate.invalidate(second)
+                XCTAssertEqual(gate.friendshipCandidate(for: record, pins: f.pins, nowMs: now), original)
+            }
+        }
+        XCTAssertEqual(pins.reads, 0)
+        XCTAssertEqual(f.blobs.writes, 2)
+    }
+
+    func testUniqueConnectionDoesNotFallBackFromExpiredObservationToDuplicate() throws {
+        let f = try fixture(), link = try TestLink(f, now: now), record = try displayed(f)
+        XCTAssertEqual(link.gate.friendshipCandidate(for: record, pins: f.pins, nowMs: now + 900_000), link.candidate)
+        link.time = now + 900_001
+        XCTAssertNil(link.gate.friendshipCandidate(for: record, pins: f.pins, nowMs: link.time))
+        let fresh = try PacketCrypto.makeHello(identity: f.remote, createdAtMs: link.time)
+        let second = UUID()
+        try link.gate.observe(fresh, peerId: second, localNodeId: f.owner.nodeId, nowMs: link.time)
+        XCTAssertNil(link.gate.friendshipCandidate(for: record, pins: f.pins, nowMs: link.time))
+        link.gate.invalidate(link.candidate.peerId)
+        let selected = try XCTUnwrap(link.gate.friendshipCandidate(for: record, pins: f.pins, nowMs: link.time))
+        XCTAssertEqual(selected.peerId, second)
+        XCTAssertThrowsError(try prepare(f, link: link))
+    }
+
+    func testUniqueConnectionRejectsAmbiguousReplyDuringContactRead() throws {
+        let f = try fixture(), pending = try pendingDecision(f), link = try TestLink(f, now: now)
+        let state = try f.repo.accept(pending, identity: f.owner, contacts: RequestPins(f), ownerConfirmed: true, now: now).state
+        let accepted = try XCTUnwrap(state.records.first)
+        let pins = RequestPins(f), second = UUID(), writes = f.blobs.writes
+        pins.onRead = {
+            try link.gate.observe(f.hello, peerId: second, localNodeId: f.owner.nodeId, nowMs: link.time)
+        }
+        XCTAssertThrowsError(try prepare(f, action: .accept, expected: accepted, contacts: pins, link: link)) {
+            XCTAssertEqual($0 as? ContactPinError, .staleConfirmation)
+        }
+        XCTAssertEqual(pins.reads, 1)
+        pins.onRead = nil
+        link.gate.invalidate(second)
+        let reply = try prepare(f, action: .accept, expected: accepted, contacts: pins, link: link)
+        XCTAssertEqual(try decode(reply, f).requestId, accepted.incomingId)
+        XCTAssertEqual(f.repo.state, state)
+        XCTAssertEqual(f.blobs.writes, writes)
+    }
+
+    func testUniqueConnectionWithholdsRequestIfDuplicateAppearsDuringStorageCheck() throws {
+        let f = try fixture(), link = try TestLink(f, now: now), record = try displayed(f)
+        var ambiguous = link.gate
+        try ambiguous.observe(f.hello, peerId: UUID(), localNodeId: f.owner.nodeId, nowMs: now)
+        let reads = f.blobs.reads, writes = f.blobs.writes
+        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, expected: record, identity: f.owner,
+            candidate: link.candidate, contacts: RequestPins(f), ownAlias: alias, now: { link.time },
+            activeGate: { f.blobs.reads == reads ? link.gate : ambiguous })) {
+            XCTAssertEqual($0 as? ContactPinError, .staleConfirmation)
+        }
+        XCTAssertGreaterThan(f.blobs.reads, reads)
+        XCTAssertEqual(f.blobs.writes, writes)
+    }
+
     func testLiveRequestRequiresConnectedLinkBeforeReadingContacts() throws {
         let f = try fixture(), link = try TestLink(f, now: now), pins = RequestPins(f)
         let reads = f.blobs.reads, writes = f.blobs.writes

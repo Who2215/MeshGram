@@ -209,7 +209,7 @@ public final class FriendStateRepository {
         }
         func greeting(at time: Int64) throws -> HelloPacket {
             guard let gate = activeGate() else { throw ContactPinError.staleConfirmation }
-            return try gate.hello(for: candidate, nowMs: time)
+            return try gate.friendshipHello(for: candidate, nowMs: time)
         }
         // Never invoke the scanner or contact storage while holding the repository lock.
         _ = try greeting(at: now())

@@ -344,19 +344,34 @@ final class NearbyScanner: NSObject, ObservableObject, CBCentralManagerDelegate 
             peers[index].verificationDetail = detail
         }
     }
+    private func readyForFriendship(_ link: Link) -> Bool {
+        current(link) && link.peripheral.state == .connected && link.notify?.isNotifying == true &&
+            link.write != nil && link.queue?.state == .completed
+    }
+
+    @MainActor
+    func friendshipCandidate(for record: FriendRecord) -> ContactConfirmationGate.Candidate? {
+        guard contactsAvailable, let book = contactBook, let identity = searchIdentity,
+              let model = cachedFriendship, model.phase == .ready, model.state?.records.contains(record) == true
+        else { return nil }
+        let owner = PublicIdentity(nodeId: identity.nodeId, fingerprint: identity.publicFingerprint)
+        guard publicIdentity == owner, model.isBound(to: owner),
+              let candidate = confirmationGate.friendshipCandidate(for: record, pins: book,
+                  nowMs: Int64(Date().timeIntervalSince1970 * 1000)),
+              let link = connections[candidate.peerId], readyForFriendship(link) else { return nil }
+        return candidate
+    }
+
     @MainActor
     func prepareFriendship(_ action: FriendPacket.Action, expected: FriendRecord,
                            candidate: ContactConfirmationGate.Candidate, ownAlias: String,
                            ownAvatarData: String = "") throws -> PreparedFriendshipPacket {
-        guard let link = connections[candidate.peerId], let identity = searchIdentity,
-              let model = cachedFriendship else { throw ContactPinError.staleConfirmation }
-        let owner = PublicIdentity(nodeId: identity.nodeId, fingerprint: identity.publicFingerprint)
-        guard model.isBound(to: owner) else { throw ConsentError.unauthorized }
+        guard friendshipCandidate(for: expected) == candidate, let link = connections[candidate.peerId],
+              let owner = publicIdentity, let model = cachedFriendship else { throw ContactPinError.staleConfirmation }
         return try model.prepareFriendship(action, expected: expected, candidate: candidate,
             ownAlias: ownAlias, ownAvatarData: ownAvatarData) {
             // The same peripheral UUID can reappear with a different delegate or greeting.
-            guard self.current(link), link.peripheral.state == .connected, link.notify?.isNotifying == true,
-                  link.write != nil, link.queue?.state == .completed, self.publicIdentity == owner,
+            guard self.readyForFriendship(link), self.publicIdentity == owner,
                   self.cachedFriendship === model, self.contactsAvailable,
                   self.contactBook?.match(nodeId: candidate.nodeId, fingerprint: candidate.fingerprint) == .confirmed
             else { return nil }
