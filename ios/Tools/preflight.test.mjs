@@ -172,7 +172,7 @@ test('UI smoke uses only a new CI simulator and exports bounded screenshots, nev
   assert.match(script, /codesign --verify --strict/);
   assert.match(script, /Signature=adhoc/);
   assert.doesNotMatch(script, /CODE_SIGNING_ALLOWED=NO|-allowProvisioningUpdates/);
-  assert.equal(new Set(requiredCases).size, 5);
+  assert.equal(new Set(requiredCases).size, 6);
   assert.deepEqual([...script.matchAll(/^run_case (\w+)/gm)].map(m => m[1]), requiredCases);
   assert.deepEqual([...ui.matchAll(/func (test\w+)\(/g)].map(m => m[1]).sort(), [...requiredCases].sort());
   assert.ok(script.includes('-only-testing:"MeshGramUITests/FriendshipUITests/$method"'));
@@ -212,7 +212,9 @@ test('only the simulator test build can offer a synthetic invitation peer', () =
   const normal = source.replace(/#if targetEnvironment\(simulator\) && MESHGRAM_UI_TESTS[\s\S]*?#endif/g, '');
   assert.match(source, /arguments\.contains\("-MeshGramTestPeer"\)/);
   assert.match(source, /fixture-retry\.invite/);
-  assert.doesNotMatch(normal, /SimulatedPreviewPeer|simulatedPeer|MeshGramTestPeer|fixture[.-]|MESHGRAM_UI_TESTS|temporaryDirectory/);
+  assert.match(source, /fixture\.incoming/);
+  assert.match(source, /receiveFriendship\(packet, ownIdentity: owner, pins: pins\)/);
+  assert.doesNotMatch(normal, /SimulatedPreviewPeer|simulatedPeer|MeshGramTestPeer|fixture[.-]|MESHGRAM_UI_TESTS|temporaryDirectory|receiveTestRequest|Получить тестовую заявку/);
   assert.match(normal, /private var peer: any PreviewPeer \{\s*return scanner\s*\}/);
 });
 
@@ -263,12 +265,13 @@ test('a successful simulator cannot hide a missing case, failed command or incom
     if (fault === 'missing') continue;
     const report = JSON.parse(readFileSync(join(work, 'artifacts/ui-summary.json'), 'utf8'));
     assert.equal(report.passed, fault === 'none', fault);
-    assert.equal(report.uiTestCases, notStarted ? 4 : 5);
+    assert.equal(report.uiTestCases, notStarted ? 5 : 6);
     assert.equal(report.uiFailures, notStarted ? null : 0);
     assert.deepEqual(report.cases.map(c => c.method), requiredCases);
-    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, 2, notStarted ? 0 : 2, 2, fault === 'lost-image' ? 1 : 2]);
+    assert.deepEqual(report.cases.map(c => c.screenshotCount), [2, 2, notStarted ? 0 : 2, 2, 2, fault === 'lost-image' ? 1 : 2]);
     if (fault === 'none') {
-      assert.deepEqual(report.screenshots.slice(-2).map(s => s.name), ['friendship-ui-09.png', 'friendship-ui-10.png']);
+      assert.deepEqual(report.screenshots.slice(-4).map(s => s.name),
+        ['friendship-ui-09.png', 'friendship-ui-10.png', 'friendship-ui-11.png', 'friendship-ui-12.png']);
     }
   }
 });

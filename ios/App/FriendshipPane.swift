@@ -356,6 +356,14 @@ struct FriendshipPane: View {
                     .accessibilityIdentifier("friendship.setup")
             }
             if let state = model.state {
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+                if ProcessInfo.processInfo.arguments.contains("-MeshGramTestPeer"),
+                   model.phase == .ready, state.records.isEmpty, !state.inviteToken.isEmpty,
+                   scanner.contactsAvailable, scanner.confirmedContacts.count == 1 {
+                    Button("Получить тестовую заявку") { model.receiveTestRequest() }
+                        .accessibilityIdentifier("fixture.incoming")
+                }
+#endif
                 if state.records.isEmpty { Text("Список друзей пока пуст") }
                 ForEach(state.records, id: \.nodeId) { record in
                     VStack(alignment: .leading, spacing: 6) {
@@ -437,6 +445,24 @@ struct FriendshipPane: View {
 }
 
 #if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+private extension FriendshipModel {
+    func receiveTestRequest() {
+        do {
+            let owner = try verifiedOwner()
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            guard let state, state.records.isEmpty, !state.inviteToken.isEmpty, now < state.inviteExpiresAtMs
+            else { throw ConsentError.unauthorized }
+            let pins = try ContactPins.load(from: ContactKeychainStore())
+            let hello = try PacketCrypto.makeHello(identity: owner, createdAtMs: now)
+            let packet = try SimulatedPreviewPeer.request(hello: hello, recipient: identity, pins: pins,
+                                                          inviteToken: state.inviteToken, now: now)
+            receiveFriendship(packet, ownIdentity: owner, pins: pins)
+        } catch {
+            status = "Не удалось подготовить тестовую заявку."
+        }
+    }
+}
+
 // Only the isolated UI runner supplies a synthetic peer. No code or keys come from launch arguments.
 @MainActor
 private final class SimulatedPreviewPeer: PreviewPeer {
@@ -449,6 +475,16 @@ private final class SimulatedPreviewPeer: PreviewPeer {
     private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
     init(scanner: NearbyScanner) { self.scanner = scanner }
+
+    static func request(hello: HelloPacket, recipient: NearbyScanner.PublicIdentity, pins: ContactBook,
+                        inviteToken: String, now: Int64) throws -> SecureMessagePacket {
+        guard pins.match(nodeId: sender.nodeId, fingerprint: sender.publicFingerprint) == .confirmed
+        else { throw ConsentError.unauthorized }
+        let body = try FriendPacket(action: .request, requestId: UUID().uuidString.lowercased(),
+                                    alias: "Тестовый узел", inviteToken: inviteToken)
+        return try PacketCrypto.encrypt(JSONEncoder().encode(body), identity: sender, recipient: hello,
+            trustedNodeId: recipient.nodeId, trustedFingerprint: recipient.fingerprint, createdAtMs: now)
+    }
 
     func connect(disconnect: Bool) throws -> String {
         guard let owner = publicIdentity, try ContactPins.load(from: ContactKeychainStore()).contacts.isEmpty

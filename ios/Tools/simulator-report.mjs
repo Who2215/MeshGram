@@ -10,6 +10,7 @@ export const requiredCases = [
   'testRussianInvitationPreviewOnFreshSimulator',
   'testRussianKeyComparisonOnFreshSimulator',
   'testRussianLocalRequestOnFreshSimulator',
+  'testRussianIncomingRequestOnFreshSimulator',
 ];
 
 export function checkLog(method, log) {

@@ -294,18 +294,15 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
-    func testRussianLocalRequestOnFreshSimulator() throws {
-        let app = launchRussianApp(testPeer: true)
-        createList(in: app)
+    private func confirmSimulatedSender(in app: XCUIApplication) -> String {
         let preview = app.buttons["friendship.preview"]
         reveal(preview, in: app)
         preview.tap()
-        let connect = app.buttons["fixture.connect"], prepare = app.buttons["fixture.pinned"]
-        let verify = app.buttons["preview.verify"], request = app.buttons["preview.request"]
+        let connect = app.buttons["fixture.connect"]
         XCTAssertTrue(connect.waitForExistence(timeout: 10))
-        XCTAssertFalse(request.exists)
+        XCTAssertFalse(app.buttons["preview.request"].exists)
         connect.tap()
-        verify.tap()
+        app.buttons["preview.verify"].tap()
         let shown = app.staticTexts["preview.fingerprint"]
         XCTAssertTrue(shown.waitForExistence(timeout: 10))
         let fingerprint = shown.label
@@ -315,6 +312,91 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertTrue(comparison.waitForExistence(timeout: 5))
         comparison.buttons["Данные совпадают, сохранить ключи"].tap()
         XCTAssertTrue(app.staticTexts["Ключи сохранены на этом iPhone."].waitForExistence(timeout: 10))
+        return fingerprint
+    }
+
+    @MainActor
+    func testRussianIncomingRequestOnFreshSimulator() throws {
+        let app = launchRussianApp(testPeer: true)
+        createList(in: app)
+        let fingerprint = confirmSimulatedSender(in: app)
+        app.buttons["preview.close"].tap()
+        let invite = app.buttons["friendship.invite"], issue = app.buttons["invite.issue"]
+        let deliver = app.buttons["fixture.incoming"]
+        XCTAssertFalse(deliver.exists)
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(issue.waitForExistence(timeout: 10))
+        issue.tap()
+        let create = app.alerts["Создать приглашение?"]
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.buttons["Создать"].tap()
+        XCTAssertTrue(app.buttons["invite.copy"].waitForExistence(timeout: 10))
+        app.buttons["invite.close"].tap()
+        reveal(deliver, in: app, towardTop: true)
+        deliver.tap()
+
+        let incoming = app.staticTexts.matching(NSPredicate(format: "label == %@", "Входящая заявка")).firstMatch
+        let friend = app.staticTexts.matching(NSPredicate(format: "label == %@", "Друг"))
+        let accept = app.buttons.matching(NSPredicate(format: "label == %@", "Принять заявку на этом iPhone")).firstMatch
+        let alert = app.alerts["Принять заявку на этом iPhone?"]
+        XCTAssertTrue(incoming.waitForExistence(timeout: 10))
+        XCTAssertFalse(deliver.exists)
+        @MainActor
+        func openDecision() {
+            XCTAssertTrue(incoming.exists)
+            XCTAssertFalse(friend.firstMatch.exists)
+            reveal(accept, in: app)
+            accept.tap()
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            let expected = NSPredicate(format: "label CONTAINS %@", fingerprint)
+            XCTAssertTrue(alert.staticTexts.matching(expected).firstMatch.exists)
+            XCTAssertTrue(alert.buttons["Принять локально"].exists)
+        }
+
+        openDecision()
+        alert.buttons["Отмена"].tap()
+        XCTAssertFalse(alert.exists)
+        openDecision()
+        cycleForeground(app)
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: alert)
+        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed)
+        openDecision()
+        let dialog = XCTAttachment(screenshot: app.screenshot())
+        dialog.name = "friendship-incoming-confirmation"
+        dialog.lifetime = .keepAlways
+        add(dialog)
+        alert.buttons["Принять локально"].tap()
+        XCTAssertTrue(friend.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(incoming.exists)
+        XCTAssertFalse(accept.exists)
+        XCTAssertTrue(app.staticTexts["friendship.status"].label.contains("Ответ собеседнику не отправлен"))
+
+        app.terminate(); app.launch()
+        requireStatus("список прочитан", in: app)
+        reveal(friend.firstMatch, in: app)
+        XCTAssertEqual(friend.count, 1)
+        XCTAssertFalse(incoming.exists)
+        XCTAssertFalse(accept.exists)
+        let restored = XCTAttachment(screenshot: app.screenshot())
+        restored.name = "friendship-incoming-restored"
+        restored.lifetime = .keepAlways
+        add(restored)
+        reveal(invite, in: app)
+        invite.tap()
+        XCTAssertTrue(issue.waitForExistence(timeout: 10))
+        XCTAssertEqual(issue.label, "Создать приглашение")
+        XCTAssertFalse(app.buttons["invite.revoke"].exists)
+    }
+
+    @MainActor
+    func testRussianLocalRequestOnFreshSimulator() throws {
+        let app = launchRussianApp(testPeer: true)
+        createList(in: app)
+        let fingerprint = confirmSimulatedSender(in: app)
+        let preview = app.buttons["friendship.preview"], prepare = app.buttons["fixture.pinned"]
+        let verify = app.buttons["preview.verify"], request = app.buttons["preview.request"]
+        let shown = app.staticTexts["preview.fingerprint"]
         let retry = app.buttons["preview.retry"]
         reveal(retry, in: app)
         retry.tap()
