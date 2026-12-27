@@ -178,12 +178,16 @@ public struct FriendState: Codable, Equatable, Sendable {
               (discoverable && peerDiscoverable && nearby) || !inviteToken.isEmpty else { return result(.rejected) }
         _ = try FriendPacket(action: .request, requestId: requestId, alias: peerAlias, inviteToken: inviteToken)
         let previous = records.first { $0.nodeId == peer.nodeId }
-        guard previous == nil || previous?.fingerprint == peer.fingerprint else { return result(.rejected) }
-        if isFriend(peer.nodeId, fingerprint: peer.fingerprint) || (previous?.outgoingId != nil && previous?.blocked == false) { return result(.ignored) }
-        guard previous != nil || records.count < Self.maximumRecords else { return result(.rejected) }
+        if let previous {
+            // Neither an invitation nor proximity authorizes lifting a block.
+            guard !previous.blocked, previous.fingerprint == peer.fingerprint else { return result(.rejected) }
+            if previous.accepted || previous.outgoingId != nil { return result(.ignored) }
+        } else if records.count >= Self.maximumRecords {
+            return result(.rejected)
+        }
         let record = try FriendRecord(nodeId: peer.nodeId, fingerprint: peer.fingerprint, alias: peerAlias,
             outgoingId: requestId, outgoingInviteToken: inviteToken,
-            incomingId: previous?.blocked == true ? nil : previous?.incomingId, updatedAtMs: now)
+            incomingId: previous?.incomingId, updatedAtMs: now)
         var next = self; next.records = records.filter { $0.nodeId != peer.nodeId } + [record]
         return Transition(state: next, outcome: .changed)
     }

@@ -19,8 +19,8 @@ final class PreparedFriendshipPacketTests: XCTestCase {
             signingPublicKey: identity.signingKey.publicKey.derRepresentation.base64EncodedString(),
             fingerprint: identity.publicFingerprint, confirmedAtMs: now)
     }
-    private func fixture(intent: Bool = true) throws -> Fixture {
-        let owner = LocalIdentity(nodeId: "owner"), remote = LocalIdentity(nodeId: "peer")
+    private func fixture(intent: Bool = true, peerNode: String = "peer") throws -> Fixture {
+        let owner = LocalIdentity(nodeId: "owner"), remote = LocalIdentity(nodeId: peerNode)
         let keys = TestStateKeys(), blobs = TestStateBlobs()
         let repo = FriendStateRepository(keys: keys, blobs: blobs, localNodeId: owner.nodeId, ownFingerprint: owner.publicFingerprint)
         try repo.initializeNew()
@@ -49,6 +49,63 @@ final class PreparedFriendshipPacketTests: XCTestCase {
             trustedNodeId: f.owner.nodeId, trustedFingerprint: f.owner.publicFingerprint, createdAtMs: now)
         return try AuthenticatedPayload.open(encrypted, identity: f.owner, pins: f.pins)
     }
+    private func signedInvite(_ f: Fixture) throws -> (FriendStateRepository, HelloPacket) {
+        let issuer = FriendStateRepository(keys: TestStateKeys(), blobs: TestStateBlobs(),
+            localNodeId: f.remote.nodeId, ownFingerprint: f.remote.publicFingerprint)
+        try issuer.initializeNew()
+        let code = try issuer.issueInviteCode(identity: f.remote, alias: "Участник", ownerConfirmed: true, now: now)
+        let preview = try FriendInvitePreview(code, localNodeId: f.owner.nodeId,
+            localFingerprint: f.owner.publicFingerprint, pins: f.pins, now: now)
+        XCTAssertTrue(preview.matchesSavedKeys)
+        let invitation = try FriendInviteCodec.parse(code, localNodeId: f.owner.nodeId, pins: f.pins, now: now)
+        return (issuer, invitation)
+    }
+
+    func testInviteAndNearbyRequestsCannotLiftPersistedBlock() throws {
+        let f = try fixture(peerNode: "blocked-peer")
+        _ = try f.repo.setDiscoverable(true)
+        let blocked = try f.repo.block(f.remote.nodeId).state
+        XCTAssertEqual(blocked.records.first?.blocked, true)
+        let contact = try XCTUnwrap(f.pins.contacts.first)
+        let (_, invitation) = try signedInvite(f)
+        let writes = f.blobs.writes, ciphertext = f.blobs.value
+        for nearby in [false, true] {
+            let result = try f.repo.request(peer: contact, peerAlias: invitation.alias,
+                peerDiscoverable: nearby, nearby: nearby, inviteToken: nearby ? "" : invitation.frameId, now: now + 1)
+            XCTAssertEqual(result.outcome, .rejected)
+            XCTAssertEqual(result.state, blocked)
+            XCTAssertEqual(f.repo.state, blocked)
+            XCTAssertEqual(f.blobs.writes, writes)
+            XCTAssertEqual(f.blobs.value, ciphertext)
+            XCTAssertThrowsError(try prepare(f, time: now + 1))
+            XCTAssertEqual(try f.repo.load(), blocked)
+        }
+    }
+
+    func testPinnedInvitationPreparesOnlyAPendingRequest() throws {
+        let f = try fixture(intent: false, peerNode: "inviting-peer")
+        let (issuer, invitation) = try signedInvite(f)
+        XCTAssertThrowsError(try prepare(f))
+        let contact = try XCTUnwrap(f.pins.contacts.first)
+        let request = try f.repo.request(peer: contact, peerAlias: invitation.alias,
+            peerDiscoverable: false, nearby: false, inviteToken: invitation.frameId, requestId: requestId, now: now)
+        XCTAssertEqual(request.outcome, .changed)
+        XCTAssertFalse(request.state.isFriend(contact.nodeId, fingerprint: contact.fingerprint))
+        XCTAssertEqual(try f.repo.load(), request.state)
+
+        // Use the independently verified greeting for encryption, not the invitation as a nearby observation.
+        let prepared = try prepare(f)
+        XCTAssertEqual(issuer.state?.inviteToken, invitation.frameId)
+        let packet = try JSONDecoder().decode(SecureMessagePacket.self, from: prepared.wireData)
+        let receipt = try issuer.receiveFriendship(packet, identity: f.remote,
+            pins: ContactBook(contacts: [pin(f.owner)]), nearby: false, now: now)
+        XCTAssertEqual(receipt.outcome, .changed)
+        XCTAssertEqual(receipt.state.inviteToken, "")
+        XCTAssertEqual(receipt.state.records.first?.incomingId, requestId)
+        XCTAssertEqual(receipt.state.records.first?.accepted, false)
+        XCTAssertEqual(try issuer.load(), receipt.state)
+    }
+
     func testNoLoadedStateOrDurableIntentCannotProducePacketOrInitialize() throws {
         let f = try fixture(intent: false), untouched = FriendStateRepository(keys: TestStateKeys(), blobs: TestStateBlobs(),
             localNodeId: f.owner.nodeId, ownFingerprint: f.owner.publicFingerprint)
