@@ -157,7 +157,7 @@ public struct ContactConfirmationGate {
         guard nowMs > 0, hello.createdAtMs > 0, hello.hops == 0, !difference.overflow,
               (-Int64(900_000)...Int64(120_000)).contains(difference.partialValue) else { throw ContactPinError.staleConfirmation }
     }
-    fileprivate func hello(for candidate: Candidate, nowMs: Int64) throws -> HelloPacket {
+    func hello(for candidate: Candidate, nowMs: Int64) throws -> HelloPacket {
         guard let current = observed[candidate.peerId], current.candidate == candidate else {
             throw ContactPinError.staleConfirmation
         }

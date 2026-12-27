@@ -344,6 +344,26 @@ final class NearbyScanner: NSObject, ObservableObject, CBCentralManagerDelegate 
             peers[index].verificationDetail = detail
         }
     }
+    @MainActor
+    func prepareFriendship(_ action: FriendPacket.Action, expected: FriendRecord,
+                           candidate: ContactConfirmationGate.Candidate, ownAlias: String,
+                           ownAvatarData: String = "") throws -> PreparedFriendshipPacket {
+        guard let link = connections[candidate.peerId], let identity = searchIdentity,
+              let model = cachedFriendship else { throw ContactPinError.staleConfirmation }
+        let owner = PublicIdentity(nodeId: identity.nodeId, fingerprint: identity.publicFingerprint)
+        guard model.isBound(to: owner) else { throw ConsentError.unauthorized }
+        return try model.prepareFriendship(action, expected: expected, candidate: candidate,
+            ownAlias: ownAlias, ownAvatarData: ownAvatarData) {
+            // The same peripheral UUID can reappear with a different delegate or greeting.
+            guard self.current(link), link.peripheral.state == .connected, link.notify?.isNotifying == true,
+                  link.write != nil, link.queue?.state == .completed, self.publicIdentity == owner,
+                  self.cachedFriendship === model, self.contactsAvailable,
+                  self.contactBook?.match(nodeId: candidate.nodeId, fingerprint: candidate.fingerprint) == .confirmed
+            else { return nil }
+            return self.confirmationGate
+        }
+    }
+
     private func enqueueFriendship(_ payload: Data, from link: Link) {
         guard current(link), contactsAvailable, let book = contactBook,
               let candidate = confirmationGate.candidate(for: link.peripheral.identifier),

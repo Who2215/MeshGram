@@ -76,6 +76,23 @@ final class FriendshipModel: ObservableObject {
             status = "Защищённый список недоступен или не прошёл проверку. Данные не очищены; создание нового списка запрещено."
         }
     }
+    func prepareFriendship(_ action: FriendPacket.Action, expected: FriendRecord,
+                           candidate: ContactConfirmationGate.Candidate, ownAlias: String, ownAvatarData: String,
+                           activeGate: () -> ContactConfirmationGate?) throws -> PreparedFriendshipPacket {
+        let owner = try verifiedOwner()
+        guard let repository, state?.records.contains(expected) == true else { throw FriendStoreError.conflict }
+        do {
+            return try repository.prepareFriendship(action, expected: expected, identity: owner, candidate: candidate,
+                contacts: ContactKeychainStore(), ownAlias: ownAlias, ownAvatarData: ownAvatarData,
+                now: { Int64(Date().timeIntervalSince1970 * 1000) }, activeGate: activeGate)
+        } catch {
+            if repository.state == nil {
+                state = nil; phase = .unavailable
+                status = "Список друзей недоступен. Повторите чтение вручную. Ничего не отправлено."
+            }
+            throw error
+        }
+    }
     func receiveFriendship(_ packet: SecureMessagePacket, ownIdentity: LocalIdentity, pins: ContactBook) {
         guard identityIsCurrent() else { invalidate(); return }
         guard phase == .ready, let repository else { return }

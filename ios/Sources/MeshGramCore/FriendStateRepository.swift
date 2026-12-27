@@ -199,12 +199,33 @@ public final class FriendStateRepository {
         try mutate { $0.ownerBlock(nodeId) }
     }
 
-    /// Prepare only the displayed intent. A prepared packet is not permission to transmit it.
+    /// Read the live link each time, not a captured gate. Preparation does not authorize transmission.
     public func prepareFriendship(_ action: FriendPacket.Action, expected: FriendRecord, identity: LocalIdentity,
-                                  recipient: HelloPacket, contacts: any ContactPinStorage, ownAlias: String,
-                                  ownAvatarData: String = "", now: Int64) throws -> PreparedFriendshipPacket {
-        // Contact storage can call back into this repository. Check the record after that read.
+                                  candidate: ContactConfirmationGate.Candidate, contacts: any ContactPinStorage,
+                                  ownAlias: String, ownAvatarData: String = "", now: () -> Int64,
+                                  activeGate: () -> ContactConfirmationGate?) throws -> PreparedFriendshipPacket {
+        guard candidate.nodeId == expected.nodeId, candidate.fingerprint == expected.fingerprint else {
+            throw ConsentError.unauthorized
+        }
+        func greeting(at time: Int64) throws -> HelloPacket {
+            guard let gate = activeGate() else { throw ContactPinError.staleConfirmation }
+            return try gate.hello(for: candidate, nowMs: time)
+        }
+        // Never invoke the scanner or contact storage while holding the repository lock.
+        _ = try greeting(at: now())
         let pins = try ContactPins.load(from: contacts)
+        let timestamp = now()
+        let recipient = try greeting(at: timestamp)
+        let packet = try prepareLocked(action, expected: expected, identity: identity, recipient: recipient,
+            pins: pins, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: timestamp)
+        _ = try greeting(at: now())
+        guard state?.records.contains(expected) == true else { throw ConsentError.unauthorized }
+        return packet
+    }
+
+    private func prepareLocked(_ action: FriendPacket.Action, expected: FriendRecord, identity: LocalIdentity,
+                               recipient: HelloPacket, pins: ContactBook, ownAlias: String,
+                               ownAvatarData: String, now: Int64) throws -> PreparedFriendshipPacket {
         lock.lock(); defer { lock.unlock() }
         let current = try checkedCurrent(identity: identity)
         guard expected.nodeId == recipient.originNodeId, current.records.contains(expected) else {
