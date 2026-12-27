@@ -31,10 +31,16 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         return try Fixture(owner: owner, remote: remote, keys: keys, blobs: blobs, repo: repo,
                        hello: PacketCrypto.makeHello(identity: remote, createdAtMs: now), pins: ContactBook(contacts: [pin(remote)]))
     }
-    private func prepare(_ f: Fixture, action: FriendPacket.Action = .request, time: Int64? = nil,
-                         avatar: String = "") throws -> PreparedFriendshipPacket {
-        try f.repo.prepareFriendship(action, identity: f.owner, recipient: f.hello, pins: f.pins,
-                                     ownAlias: alias, ownAvatarData: avatar, now: time ?? now)
+    private func displayed(_ f: Fixture) throws -> FriendRecord {
+        if let record = f.repo.state?.records.first(where: { $0.nodeId == f.remote.nodeId }) { return record }
+        // Supply a plausible stale snapshot even when the repository has no durable intent.
+        return try FriendRecord(nodeId: f.remote.nodeId, fingerprint: f.remote.publicFingerprint,
+            alias: "Peer", outgoingId: requestId, outgoingInviteToken: "peer-invite", updatedAtMs: now)
+    }
+    private func prepare(_ f: Fixture, action: FriendPacket.Action = .request, expected: FriendRecord? = nil,
+                         contacts: RequestPins? = nil, time: Int64? = nil, avatar: String = "") throws -> PreparedFriendshipPacket {
+        try f.repo.prepareFriendship(action, expected: expected ?? displayed(f), identity: f.owner,
+            recipient: f.hello, contacts: contacts ?? RequestPins(f), ownAlias: alias, ownAvatarData: avatar, now: time ?? now)
     }
     private func decode(_ prepared: PreparedFriendshipPacket, _ f: Fixture) throws -> FriendPacket {
         let packet = try JSONDecoder().decode(SecureMessagePacket.self, from: prepared.wireData)
@@ -287,7 +293,7 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         let cancelled = try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true)
         XCTAssertEqual(cancelled.outcome, .changed)
         XCTAssertEqual(try f.repo.load(), baseline)
-        XCTAssertThrowsError(try prepare(f))
+        XCTAssertThrowsError(try prepare(f, expected: original))
         let replacement = try request()
         XCTAssertNotEqual(original.outgoingId, replacement.outgoingId)
         let writes = f.blobs.writes
@@ -473,11 +479,93 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         XCTAssertEqual(blobs.writes, writes + 1)
     }
 
+    func testBoundRequestRejectsCancelledAndReissuedIntentForSamePeer() throws {
+        let f = try fixture(), original = try displayed(f)
+        let cancelled = try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true)
+        XCTAssertEqual(cancelled.outcome, .changed)
+        XCTAssertThrowsError(try prepare(f, expected: original))
+        let changed = try f.repo.request(peer: pin(f.remote), peerAlias: original.alias, peerDiscoverable: false,
+            nearby: false, inviteToken: original.outgoingInviteToken, requestId: "replacement-request-id", now: now)
+        let next = try XCTUnwrap(changed.state.records.first)
+        let writes = f.blobs.writes
+        XCTAssertThrowsError(try prepare(f, expected: original)) {
+            XCTAssertEqual($0 as? ConsentError, .unauthorized)
+        }
+        XCTAssertEqual(try decode(prepare(f, expected: next), f).requestId, "replacement-request-id")
+        XCTAssertEqual(f.blobs.writes, writes)
+    }
+
+    func testBoundAcceptRejectsReplacementDuringContactRead() throws {
+        let f = try fixture(), pending = try pendingDecision(f), pins = RequestPins(f)
+        let original = try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now).state
+        let accepted = try XCTUnwrap(original.records.first)
+        let next = try FriendRecord(nodeId: accepted.nodeId, fingerprint: accepted.fingerprint,
+            alias: accepted.alias, outgoingId: accepted.outgoingId, outgoingInviteToken: accepted.outgoingInviteToken,
+            incomingId: "replacement-request-id", accepted: true, updatedAtMs: accepted.updatedAtMs)
+        let replacement = try FriendState(records: [next])
+        let writes = f.blobs.writes
+        pins.onRead = { _ = try f.repo.save(replacement, basedOn: original) }
+        XCTAssertThrowsError(try prepare(f, action: .accept, expected: accepted, contacts: pins)) {
+            XCTAssertEqual($0 as? ConsentError, .unauthorized)
+        }
+        pins.onRead = nil
+        XCTAssertEqual(try f.repo.load(), replacement)
+        let packet = try prepare(f, action: .accept, expected: next, contacts: pins)
+        XCTAssertEqual(try decode(packet, f).requestId, "replacement-request-id")
+        XCTAssertEqual(f.blobs.writes, writes + 1)
+    }
+
+    func testBoundRequestRejectsBlockDuringContactRead() throws {
+        let f = try fixture(), original = try displayed(f), pins = RequestPins(f)
+        let writes = f.blobs.writes
+        pins.onRead = { _ = try f.repo.block(original, identity: f.owner, ownerConfirmed: true) }
+        XCTAssertThrowsError(try prepare(f, expected: original, contacts: pins))
+        XCTAssertEqual(pins.reads, 1)
+        XCTAssertEqual(try f.repo.load().records.first?.blocked, true)
+        XCTAssertEqual(f.blobs.writes, writes + 1)
+    }
+
+    func testBoundAcceptReadsContactStorageEveryTimeWithoutChangingIntent() throws {
+        let f = try fixture(), pending = try pendingDecision(f), pins = RequestPins(f)
+        let state = try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now).state
+        let accepted = try XCTUnwrap(state.records.first)
+        let writes = f.blobs.writes
+        func reply() throws -> PreparedFriendshipPacket {
+            try prepare(f, action: .accept, expected: accepted, contacts: pins)
+        }
+        XCTAssertEqual(try decode(reply(), f).requestId, requestId)
+        pins.locked = true
+        XCTAssertThrowsError(try reply()) { XCTAssertEqual($0 as? TestStoreFailure, .injected) }
+        pins.locked = false
+        pins.records = []
+        XCTAssertThrowsError(try reply())
+        pins.records = [pin(LocalIdentity(nodeId: f.remote.nodeId))]
+        XCTAssertThrowsError(try reply())
+        XCTAssertEqual(pins.reads, 5)
+        XCTAssertEqual(f.repo.state, state)
+        XCTAssertEqual(f.blobs.writes, writes)
+    }
+
+    func testBoundRequestCannotTargetAnotherConfirmedPeerWithSameRequestId() throws {
+        let f = try fixture(), original = try displayed(f), pins = RequestPins(f)
+        let other = pin(LocalIdentity(nodeId: "other"))
+        pins.records.append(other)
+        let changed = try f.repo.request(peer: other, peerAlias: original.alias, peerDiscoverable: false,
+            nearby: false, inviteToken: original.outgoingInviteToken, requestId: requestId, now: now)
+        let wrong = try XCTUnwrap(changed.state.records.first { $0.nodeId == other.nodeId })
+        let writes = f.blobs.writes
+        XCTAssertThrowsError(try prepare(f, expected: wrong, contacts: pins)) {
+            XCTAssertEqual($0 as? ConsentError, .unauthorized)
+        }
+        XCTAssertEqual(try prepare(f, expected: original, contacts: pins).peerNodeId, original.nodeId)
+        XCTAssertEqual(f.blobs.writes, writes)
+    }
+
     func testNoLoadedStateOrDurableIntentCannotProducePacketOrInitialize() throws {
         let f = try fixture(intent: false), untouched = FriendStateRepository(keys: TestStateKeys(), blobs: TestStateBlobs(),
             localNodeId: f.owner.nodeId, ownFingerprint: f.owner.publicFingerprint)
-        XCTAssertThrowsError(try untouched.prepareFriendship(.request, identity: f.owner, recipient: f.hello,
-            pins: f.pins, ownAlias: alias, now: now)); XCTAssertNil(untouched.state)
+        XCTAssertThrowsError(try untouched.prepareFriendship(.request, expected: displayed(f), identity: f.owner,
+            recipient: f.hello, contacts: RequestPins(f), ownAlias: alias, now: now)); XCTAssertNil(untouched.state)
         XCTAssertThrowsError(try prepare(f)); XCTAssertEqual(f.keys.creations, 1); XCTAssertEqual(f.blobs.writes, 1)
     }
     func testRequestRoundTripsToActualRecipientAndFitsShortGatt() throws {
@@ -518,21 +606,23 @@ final class PreparedFriendshipPacketTests: XCTestCase {
     func testWrongOwnerNodeOrKeysCannotPrepareAndDoNotInvalidateValidSnapshot() throws {
         let f = try fixture(), original = f.repo.state
         for owner in [LocalIdentity(nodeId: "wrong"), LocalIdentity(nodeId: f.owner.nodeId)] {
-            XCTAssertThrowsError(try f.repo.prepareFriendship(.request, identity: owner, recipient: f.hello,
-                pins: f.pins, ownAlias: alias, now: now))
+            XCTAssertThrowsError(try f.repo.prepareFriendship(.request, expected: displayed(f), identity: owner,
+                recipient: f.hello, contacts: RequestPins(f), ownAlias: alias, now: now))
             XCTAssertEqual(f.repo.state, original)
         }
         XCTAssertEqual(f.blobs.writes, 2); XCTAssertEqual(f.keys.creations, 1)
     }
     func testMissingPinAndRotatedSignedHelloCannotReplaceTrust() throws {
         let f = try fixture(), rotated = LocalIdentity(nodeId: f.remote.nodeId)
-        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, identity: f.owner, recipient: f.hello,
-            pins: ContactBook(), ownAlias: alias, now: now))
-        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, identity: f.owner,
+        let pins = RequestPins(f)
+        pins.records = []
+        XCTAssertThrowsError(try prepare(f, contacts: pins))
+        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, expected: displayed(f), identity: f.owner,
             recipient: PacketCrypto.makeHello(identity: rotated, createdAtMs: now),
-            pins: f.pins, ownAlias: alias, now: now))
-        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, identity: f.owner, recipient: f.hello,
-            pins: ContactBook(contacts: [pin(rotated)]), ownAlias: alias, now: now))
+            contacts: RequestPins(f), ownAlias: alias, now: now))
+        pins.records = [pin(rotated)]
+        XCTAssertThrowsError(try prepare(f, contacts: pins))
+        XCTAssertEqual(pins.reads, 2)
         XCTAssertNotNil(f.repo.state); XCTAssertEqual(f.blobs.writes, 2)
     }
     func testForgedHelloSignatureCannotProduceEncryptedFallback() throws {
@@ -540,8 +630,8 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(f.hello)) as? [String: Any])
         object["signature"] = Data(repeating: 0, count: 72).base64EncodedString()
         let forged = try JSONDecoder().decode(HelloPacket.self, from: JSONSerialization.data(withJSONObject: object))
-        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, identity: f.owner, recipient: forged,
-            pins: f.pins, ownAlias: alias, now: now))
+        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, expected: displayed(f), identity: f.owner,
+            recipient: forged, contacts: RequestPins(f), ownAlias: alias, now: now))
         XCTAssertNotNil(f.repo.state); XCTAssertEqual(f.blobs.writes, 2)
     }
     func testBlockedAndAcceptedRecordsCannotPrepareNewRequest() throws {
@@ -600,13 +690,16 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         let f = try fixture()
         XCTAssertThrowsError(try prepare(f, action: .profile))
         XCTAssertThrowsError(try prepare(f, action: .accept))
-        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, identity: f.owner,
+        let pins = RequestPins(f)
+        pins.records = [pin(f.owner)]
+        XCTAssertThrowsError(try f.repo.prepareFriendship(.request, expected: displayed(f), identity: f.owner,
             recipient: PacketCrypto.makeHello(identity: f.owner, createdAtMs: now),
-            pins: ContactBook(contacts: [pin(f.owner)]), ownAlias: alias, now: now))
+            contacts: pins, ownAlias: alias, now: now))
         XCTAssertNotNil(f.repo.state); XCTAssertEqual(f.blobs.writes, 2)
     }
     func testPrepareWaitsForConcurrentBlockReadbackAndCannotEscapeBlockedState() throws {
         let f = try fixture(), committed = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let expected = try displayed(f)
         let attempted = DispatchSemaphore(value: 0), group = DispatchGroup(), results = NSMutableArray(), resultLock = NSLock()
         f.blobs.afterCommit = { committed.signal(); _ = release.wait(timeout: .now() + 5) }
         group.enter()
@@ -620,7 +713,7 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         DispatchQueue.global().async {
             defer { group.leave() }
             attempted.signal()
-            do { _ = try self.prepare(f); resultLock.lock(); results.add("unexpected-packet"); resultLock.unlock() }
+            do { _ = try self.prepare(f, expected: expected); resultLock.lock(); results.add("unexpected-packet"); resultLock.unlock() }
             catch { resultLock.lock(); results.add("prepare-rejected"); resultLock.unlock() }
         }
         XCTAssertEqual(attempted.wait(timeout: .now() + 5), .success); release.signal()

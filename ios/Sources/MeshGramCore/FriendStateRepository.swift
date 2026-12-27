@@ -199,11 +199,17 @@ public final class FriendStateRepository {
         try mutate { $0.ownerBlock(nodeId) }
     }
 
-    public func prepareFriendship(_ action: FriendPacket.Action, identity: LocalIdentity, recipient: HelloPacket,
-                                  pins: ContactBook, ownAlias: String, ownAvatarData: String = "",
-                                  now: Int64) throws -> PreparedFriendshipPacket {
+    /// Prepare only the displayed intent. A prepared packet is not permission to transmit it.
+    public func prepareFriendship(_ action: FriendPacket.Action, expected: FriendRecord, identity: LocalIdentity,
+                                  recipient: HelloPacket, contacts: any ContactPinStorage, ownAlias: String,
+                                  ownAvatarData: String = "", now: Int64) throws -> PreparedFriendshipPacket {
+        // Contact storage can call back into this repository. Check the record after that read.
+        let pins = try ContactPins.load(from: contacts)
         lock.lock(); defer { lock.unlock() }
         let current = try checkedCurrent(identity: identity)
+        guard expected.nodeId == recipient.originNodeId, current.records.contains(expected) else {
+            throw ConsentError.unauthorized
+        }
         return try PreparedFriendshipPacket.make(action, state: current, identity: identity, recipient: recipient,
             pins: pins, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: now)
     }
