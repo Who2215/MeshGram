@@ -18,8 +18,19 @@ final class FriendshipUITests: XCTestCase {
 
     @MainActor
     private func cycleForeground(_ app: XCUIApplication) {
+        XCTAssertEqual(app.state, .runningForeground)
         XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 10) || app.state == .runningBackgroundSuspended)
+        // Suspension can follow Home before the first sample. Never activate a terminated app.
+        let background = NSPredicate { object, _ in
+            guard let application = object as? XCUIApplication else { return false }
+            let state = application.state
+            return state == .runningBackground || state == .runningBackgroundSuspended
+        }
+        let transition = XCTNSPredicateExpectation(predicate: background, object: app)
+        guard XCTWaiter.wait(for: [transition], timeout: 10) == .completed, background.evaluate(with: app) else {
+            XCTFail("После нажатия «Домой» приложение не осталось в фоне. Состояние: \(app.state.rawValue)")
+            return
+        }
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
     }
@@ -680,6 +691,9 @@ final class FriendshipUITests: XCTestCase {
         // Leaving an unanswered alert must not revoke the stored invitation.
         revoke.tap()
         XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"),
+                                              object: cancel.buttons["Отмена"])
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed)
         returnFromHome(app)
         XCTAssertFalse(cancel.exists)
         let reload = app.buttons["friendship.reload"]
