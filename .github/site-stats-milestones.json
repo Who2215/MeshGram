@@ -1,3 +1,10 @@
 {
-  "sentMilestones": []
+  "sentMilestones": [
+    50
+  ],
+  "lastStats": {
+    "visits": 50,
+    "downloads": 2
+  },
+  "updatedAt": 1798473374
 }
