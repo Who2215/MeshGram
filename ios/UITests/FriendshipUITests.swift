@@ -316,6 +316,30 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
+    private func connectionButton(in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label == %@", "Проверить соединение")).firstMatch
+    }
+
+    @MainActor
+    private func checkConnection(in app: XCUIApplication, expected: String, screenshot: String? = nil) {
+        let button = connectionButton(in: app)
+        reveal(button, in: app)
+        button.tap()
+        let result = app.alerts["Проверка соединения"]
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        XCTAssertTrue(result.staticTexts.matching(NSPredicate(format: "label == %@", expected)).firstMatch.exists)
+        XCTAssertEqual(result.buttons.count, 1)
+        if let screenshot {
+            let picture = XCTAttachment(screenshot: app.screenshot())
+            picture.name = screenshot
+            picture.lifetime = .keepAlways
+            add(picture)
+        }
+        result.buttons["Понятно"].tap()
+        XCTAssertFalse(result.exists)
+    }
+
+    @MainActor
     func testRussianIncomingRequestOnFreshSimulator() throws {
         let app = launchRussianApp(testPeer: true)
         createList(in: app)
@@ -342,6 +366,7 @@ final class FriendshipUITests: XCTestCase {
         let alert = app.alerts["Принять заявку на этом iPhone?"]
         XCTAssertTrue(incoming.waitForExistence(timeout: 10))
         XCTAssertFalse(deliver.exists)
+        XCTAssertFalse(connectionButton(in: app).exists)
         @MainActor
         func openDecision() {
             XCTAssertTrue(incoming.exists)
@@ -371,6 +396,9 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertFalse(incoming.exists)
         XCTAssertFalse(accept.exists)
         XCTAssertTrue(app.staticTexts["friendship.status"].label.contains("Ответ собеседнику не отправлен"))
+        checkConnection(in: app, expected: "На момент проверки соединение было готово. Ответ не отправлен.",
+                        screenshot: "friendship-reply-ready")
+        XCTAssertEqual(friend.count, 1)
 
         app.terminate(); app.launch()
         requireStatus("список прочитан", in: app)
@@ -378,10 +406,7 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertEqual(friend.count, 1)
         XCTAssertFalse(incoming.exists)
         XCTAssertFalse(accept.exists)
-        let restored = XCTAttachment(screenshot: app.screenshot())
-        restored.name = "friendship-incoming-restored"
-        restored.lifetime = .keepAlways
-        add(restored)
+        XCTAssertTrue(connectionButton(in: app).exists)
         reveal(invite, in: app)
         invite.tap()
         XCTAssertTrue(issue.waitForExistence(timeout: 10))
@@ -438,6 +463,8 @@ final class FriendshipUITests: XCTestCase {
         let pending = app.staticTexts.matching(NSPredicate(format: "label == %@", "Заявка не отправлена"))
         reveal(pending.firstMatch, in: app, towardTop: true)
         XCTAssertFalse(app.buttons["friendship.accept"].exists)
+        checkConnection(in: app, expected: "На момент проверки соединение было готово. Заявка не отправлена.")
+        XCTAssertEqual(pending.count, 1)
 
         reveal(preview, in: app)
         preview.tap()
@@ -491,10 +518,10 @@ final class FriendshipUITests: XCTestCase {
         reveal(pending.firstMatch, in: app)
         XCTAssertEqual(pending.count, 1)
         XCTAssertFalse(app.buttons["friendship.accept"].exists)
-        let restored = XCTAttachment(screenshot: app.screenshot())
-        restored.name = "friendship-request-restored"
-        restored.lifetime = .keepAlways
-        add(restored)
+        checkConnection(in: app,
+                        expected: "Не удалось подтвердить связь. Откройте приложение на обоих устройствах и нажмите «Найти устройства рядом». Ничего не отправлено.",
+                        screenshot: "friendship-request-disconnected")
+        XCTAssertEqual(pending.count, 1)
 
         let block = app.buttons.matching(NSPredicate(format: "label == %@", "Заблокировать на этом iPhone")).firstMatch
         let decision = app.alerts["Заблокировать на этом iPhone?"]
@@ -521,6 +548,7 @@ final class FriendshipUITests: XCTestCase {
         decision.buttons["Заблокировать"].tap()
         XCTAssertTrue(blocked.waitForExistence(timeout: 10))
         XCTAssertFalse(pending.firstMatch.exists)
+        XCTAssertFalse(connectionButton(in: app).exists)
         XCTAssertFalse(cancelRequest.exists)
         XCTAssertFalse(block.exists)
 

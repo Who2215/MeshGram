@@ -321,6 +321,14 @@ final class FriendshipModel: ObservableObject {
     }
 }
 
+private extension FriendRecord {
+    var connectionCheckAction: FriendPacket.Action? {
+        guard !blocked else { return nil }
+        if accepted { return incomingId == nil ? nil : .accept }
+        return outgoingId != nil && incomingId == nil ? .request : nil
+    }
+}
+
 @MainActor
 struct FriendshipPane: View {
     @ObservedObject private var model: FriendshipModel
@@ -328,9 +336,11 @@ struct FriendshipPane: View {
     let scanner: NearbyScanner
     private enum Confirmation: Identifiable {
         case setup, accept(FriendRecord), block(FriendRecord), cancelRequest(FriendRecord)
+        case connection(String)
         var id: String {
             switch self {
             case .setup: return "setup"
+            case .connection: return "connection"
             case .accept(let record): return "accept|" + record.nodeId + "|" + record.fingerprint
             case .block(let record): return "block|" + record.nodeId + "|" + record.fingerprint
             case .cancelRequest(let record): return "cancel|" + record.nodeId + "|" + (record.outgoingId ?? "")
@@ -339,6 +349,7 @@ struct FriendshipPane: View {
         var title: String {
             switch self {
             case .setup: return "Создать защищённый список друзей?"
+            case .connection: return "Проверка соединения"
             case .accept: return "Принять заявку на этом iPhone?"
             case .block: return "Заблокировать на этом iPhone?"
             case .cancelRequest: return "Отменить неотправленную заявку?"
@@ -346,6 +357,7 @@ struct FriendshipPane: View {
         }
         var message: String {
             switch self {
+            case .connection(let result): return result
             case .setup:
                 return "Будут созданы отдельный ключ хранения и пустой закрытый список. Прежние ключи идентичности и контактов не заменяются. Существующий список не будет сброшен."
             case .accept(let record):
@@ -364,6 +376,38 @@ struct FriendshipPane: View {
         self.model = model
         self.scanner = scanner
     }
+
+    private func checkConnection(to record: FriendRecord, action: FriendPacket.Action) {
+        guard scenePhase == .active, model.phase == .ready else { return }
+        do {
+            try prepareCheck(to: record, action: action)
+            let detail = action == .request ? "Заявка не отправлена." : "Ответ не отправлен."
+            confirmation = .connection("На момент проверки соединение было готово. " + detail)
+        } catch ContactPinError.staleConfirmation {
+            confirmation = .connection("Не удалось подтвердить связь. Откройте приложение на обоих устройствах и нажмите «Найти устройства рядом». Ничего не отправлено.")
+        } catch ConsentError.expired {
+            confirmation = .connection("Срок действия заявки истёк. Ничего не отправлено.")
+        } catch {
+            confirmation = .connection("Не удалось проверить заявку или ключи контакта. Повторите чтение списка и сверьте ключи. Ничего не отправлено.")
+        }
+    }
+
+    private func prepareCheck(to record: FriendRecord, action: FriendPacket.Action) throws {
+        // Use a neutral name and discard the packet. No outbox, send or persistent readiness flag.
+        let alias = "Участник"
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+        if ProcessInfo.processInfo.arguments.contains("-MeshGramTestPeer"),
+           SimulatedPreviewPeer.matches(record), let owner = scanner.publicIdentity {
+            try SimulatedPreviewPeer.check(action, record: record, model: model, owner: owner, alias: alias)
+            return
+        }
+#endif
+        guard let candidate = scanner.friendshipCandidate(for: record) else {
+            throw ContactPinError.staleConfirmation
+        }
+        _ = try scanner.prepareFriendship(action, expected: record, candidate: candidate, ownAlias: alias)
+    }
+
     var body: some View {
         Section("Дружба") {
             Text(model.status).font(.footnote).foregroundStyle(.secondary)
@@ -392,6 +436,10 @@ struct FriendshipPane: View {
                         Text(record.nodeId).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                         Text(record.fingerprint).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
                         if model.phase == .ready && !record.blocked {
+                            if let action = record.connectionCheckAction {
+                                Button("Проверить соединение") { checkConnection(to: record, action: action) }
+                                    .accessibilityIdentifier("friendship.checkConnection")
+                            }
                             if record.incomingId != nil && !record.accepted {
                                 Button("Принять заявку на этом iPhone") { confirmation = .accept(record) }
                                     .accessibilityIdentifier("friendship.accept")
@@ -428,6 +476,8 @@ struct FriendshipPane: View {
         .alert(confirmation?.title ?? "", isPresented: Binding(
             get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), presenting: confirmation) { action in
             switch action {
+            case .connection:
+                EmptyView()
             case .setup:
                 Button("Создать список") { model.initializeNew() }
             case .accept(let record):
@@ -446,7 +496,9 @@ struct FriendshipPane: View {
                     model.applyOwnerAction(to: record, action: .cancelRequest)
                 }
             }
-            if case .cancelRequest = action {
+            if case .connection = action {
+                Button("Понятно", role: .cancel) {}
+            } else if case .cancelRequest = action {
                 Button("Оставить заявку", role: .cancel) {}
             } else {
                 Button("Отмена", role: .cancel) {}
@@ -492,6 +544,24 @@ private final class SimulatedPreviewPeer: PreviewPeer {
     private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
     init(scanner: NearbyScanner) { self.scanner = scanner }
+
+    static func matches(_ record: FriendRecord) -> Bool {
+        sender.nodeId == record.nodeId && sender.publicFingerprint == record.fingerprint
+    }
+
+    static func check(_ action: FriendPacket.Action, record: FriendRecord, model: FriendshipModel,
+                      owner: NearbyScanner.PublicIdentity, alias: String) throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let pins = try ContactPins.load(from: ContactKeychainStore())
+        var observed = ContactConfirmationGate()
+        try observed.observe(PacketCrypto.makeHello(identity: sender, createdAtMs: now),
+                             peerId: UUID(), localNodeId: owner.nodeId, nowMs: now)
+        guard let candidate = observed.friendshipCandidate(for: record, pins: pins, nowMs: now) else {
+            throw ContactPinError.staleConfirmation
+        }
+        _ = try model.prepareFriendship(action, expected: record, candidate: candidate,
+                                       ownAlias: alias, ownAvatarData: "", activeGate: { observed })
+    }
 
     static func request(hello: HelloPacket, recipient: NearbyScanner.PublicIdentity, pins: ContactBook,
                         inviteToken: String, now: Int64) throws -> SecureMessagePacket {
