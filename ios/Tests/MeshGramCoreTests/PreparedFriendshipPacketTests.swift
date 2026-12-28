@@ -788,7 +788,9 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         XCTAssertEqual(f.blobs.writes, writes); XCTAssertEqual(f.keys.creations, 1)
     }
     private func queue(_ packet: PreparedFriendshipPacket, limit: Int = 20) throws -> FriendshipWriteQueue {
-        try FriendshipWriteQueue(packet: packet, frameKey: 0x01020304, maximumWriteLength: limit, now: 10)
+        try FriendshipWriteQueue(packet: packet, frameKey: 0x01020304, maximumWriteLength: limit, now: 10) { _, _ in
+            throw ConsentError.unauthorized
+        }
     }
 
     func testQueueSerializesRequestAndAcceptanceWithoutChangingStoredIntent() throws {
@@ -896,6 +898,106 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         XCTAssertEqual(late.deadline, 40)
         XCTAssertThrowsError(try late.acknowledge(last, current: link.candidate, succeeded: true, now: 40))
         XCTAssertEqual(late.state, .failed)
+    }
+
+    private func transfer(_ f: Fixture, _ link: TestLink, _ pins: RequestPins,
+                          action: FriendPacket.Action = .request) throws -> FriendshipWriteQueue {
+        try f.repo.prepareFriendshipTransfer(action, expected: displayed(f), identity: f.owner,
+            candidate: link.candidate, contacts: pins, ownAlias: alias, frameKey: 123,
+            maximumWriteLength: 20, now: { link.time }, activeGate: link.active)
+    }
+
+    func testLiveTransferChecksEachWriteAndResponseWithoutRewritingStorage() throws {
+        let f = try fixture(), link = try TestLink(f, now: now), pins = RequestPins(f)
+        let q = try transfer(f, link, pins)
+        let reads = f.blobs.reads, writes = f.blobs.writes, contacts = pins.reads
+        let first = try XCTUnwrap(q.takeNext(now: { link.time }, activeGate: link.active))
+        XCTAssertNil(try q.takeNext(now: { link.time }, activeGate: link.active))
+        XCTAssertTrue(try q.acknowledge(first, succeeded: true, now: { link.time }, activeGate: link.active))
+        XCTAssertFalse(try q.acknowledge(first, succeeded: false, now: { link.time }, activeGate: link.active))
+        XCTAssertEqual(try q.takeNext(now: { link.time }, activeGate: link.active)?.sequence, 1)
+        XCTAssertEqual(pins.reads, contacts + 3)
+        XCTAssertEqual(f.blobs.reads, reads + 3)
+        XCTAssertEqual(f.blobs.writes, writes)
+    }
+
+    func testLiveTransferCancellationCannotBeUndoneByIdenticalRequest() throws {
+        let f = try fixture(), link = try TestLink(f, now: now), original = try displayed(f)
+        let q = try transfer(f, link, RequestPins(f))
+        let first = try XCTUnwrap(q.takeNext(now: { link.time }, activeGate: link.active))
+        try q.acknowledge(first, succeeded: true, now: { link.time }, activeGate: link.active)
+        _ = try f.repo.cancelLocalRequest(original, identity: f.owner, ownerConfirmed: true)
+        _ = try f.repo.request(peer: pin(f.remote), peerAlias: original.alias, peerDiscoverable: false,
+            nearby: false, inviteToken: original.outgoingInviteToken, requestId: requestId, now: now)
+        XCTAssertEqual(f.repo.state?.records.first, original)
+        XCTAssertThrowsError(try q.takeNext(now: { link.time }, activeGate: link.active)) {
+            XCTAssertEqual($0 as? ConsentError, .unauthorized)
+        }
+        XCTAssertEqual(q.state, .cancelled)
+        XCTAssertNil(q.deadline)
+    }
+
+    func testLiveTransferBlockWhileReadingPinsStopsAcceptedResponse() throws {
+        let f = try fixture(), link = try TestLink(f, now: now), pins = RequestPins(f)
+        let pending = try pendingDecision(f)
+        _ = try f.repo.accept(pending, identity: f.owner, contacts: pins, ownerConfirmed: true, now: now)
+        let accepted = try displayed(f), q = try transfer(f, link, pins, action: .accept)
+        let first = try XCTUnwrap(q.takeNext(now: { link.time }, activeGate: link.active))
+        let writes = f.blobs.writes
+        pins.onRead = { _ = try f.repo.block(accepted, identity: f.owner, ownerConfirmed: true) }
+        XCTAssertThrowsError(try q.acknowledge(first, succeeded: true, now: { link.time }, activeGate: link.active))
+        XCTAssertEqual(q.state, .cancelled)
+        XCTAssertTrue(try displayed(f).blocked)
+        XCTAssertEqual(f.blobs.writes, writes + 1)
+        XCTAssertNil(try q.takeNext(now: { link.time }, activeGate: link.active))
+    }
+
+    func testLiveTransferRotatedMissingOrLockedContactStopsNextFragment() throws {
+        for failure in 0..<3 {
+            let f = try fixture(), link = try TestLink(f, now: now), pins = RequestPins(f)
+            let q = try transfer(f, link, pins), writes = f.blobs.writes
+            let first = try XCTUnwrap(q.takeNext(now: { link.time }, activeGate: link.active))
+            try q.acknowledge(first, succeeded: true, now: { link.time }, activeGate: link.active)
+            if failure == 0 { pins.records = [pin(LocalIdentity(nodeId: f.remote.nodeId))] }
+            if failure == 1 { pins.records = [] }
+            if failure == 2 { pins.locked = true }
+            XCTAssertThrowsError(try q.takeNext(now: { link.time }, activeGate: link.active))
+            XCTAssertEqual(q.state, .cancelled)
+            pins.records = f.pins.contacts
+            pins.locked = false
+            XCTAssertNil(try q.takeNext(now: { link.time }, activeGate: link.active))
+            XCTAssertEqual(f.blobs.writes, writes)
+        }
+    }
+
+    func testLiveTransferStorageConflictOrRotatedLocalKeyStopsAcknowledgement() throws {
+        for rotate in [true, false] {
+            let f = try fixture(), link = try TestLink(f, now: now)
+            let q = try transfer(f, link, RequestPins(f)), writes = f.blobs.writes
+            let first = try XCTUnwrap(q.takeNext(now: { link.time }, activeGate: link.active))
+            if rotate { f.keys.value = SymmetricKey(size: .bits256) }
+            else { f.blobs.value = Data([1]) }
+            XCTAssertThrowsError(try q.acknowledge(first, succeeded: true, now: { link.time }, activeGate: link.active))
+            XCTAssertNil(f.repo.state)
+            XCTAssertEqual(q.state, .cancelled)
+            XCTAssertEqual(f.blobs.writes, writes)
+        }
+    }
+
+    func testLiveTransferLosesConnectionOrFreshnessDuringRecheck() throws {
+        for disconnect in [true, false] {
+            let f = try fixture(), link = try TestLink(f, now: now), pins = RequestPins(f)
+            let q = try transfer(f, link, pins)
+            let first = try XCTUnwrap(q.takeNext(now: { link.time }, activeGate: link.active))
+            pins.onRead = {
+                if disconnect { link.connected = false }
+                else { link.time += 900_001 }
+            }
+            XCTAssertThrowsError(try q.acknowledge(first, succeeded: true, now: { link.time }, activeGate: link.active)) {
+                XCTAssertEqual($0 as? ContactPinError, .staleConfirmation)
+            }
+            XCTAssertEqual(q.state, .cancelled)
+        }
     }
 
     func testReprepareUsesNewFrameNonceAndCipherButSameLogicalIntentWithoutWrites() throws {

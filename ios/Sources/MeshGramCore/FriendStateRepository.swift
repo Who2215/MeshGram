@@ -20,7 +20,9 @@ public final class FriendStateRepository {
     private let lock = NSLock()
     private var loadedKey: SymmetricKey?
     private var baseline: Data?
-    private var published: FriendState?
+    // A cancelled and re-created record can be byte-for-byte identical.
+    private var revision = UUID()
+    private var published: FriendState? { didSet { revision = UUID() } }
     public var state: FriendState? { lock.lock(); defer { lock.unlock() }; return published }
 
     public init(keys: FriendStateKeyStorage, blobs: FriendStateBlobStorage, localNodeId: String, ownFingerprint: String) {
@@ -236,9 +238,52 @@ public final class FriendStateRepository {
             candidate: candidate, pins: pins, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: now)
     }
 
+    /// Begin a single attempt. The queue retains neither the owner's identity nor the displayed record.
+    public func prepareFriendshipTransfer(_ action: FriendPacket.Action, expected: FriendRecord, identity: LocalIdentity,
+                                          candidate: ContactConfirmationGate.Candidate, contacts: any ContactPinStorage,
+                                          ownAlias: String, ownAvatarData: String = "", frameKey: UInt32,
+                                          maximumWriteLength: Int, now: () -> Int64,
+                                          activeGate: () -> ContactConfirmationGate?) throws -> FriendshipWriteQueue {
+        let version = currentRevision()
+        let packet = try prepareFriendship(action, expected: expected, identity: identity, candidate: candidate,
+            contacts: contacts, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: now, activeGate: activeGate)
+        guard currentRevision() == version else { throw ConsentError.unauthorized }
+        let updatedAt = expected.updatedAtMs
+        return try FriendshipWriteQueue(packet: packet, frameKey: frameKey, maximumWriteLength: maximumWriteLength,
+            now: ProcessInfo.processInfo.systemUptime) { [weak self] clock, active in
+                guard let self else { throw FriendStoreError.notLoaded }
+                // External calls can cancel a request, change pins or disconnect. Keep them outside the lock.
+                let pins = try ContactPins.load(from: contacts)
+                try self.checkStorage(version: version)
+                let timestamp = clock()
+                guard let gate = active() else { throw ContactPinError.staleConfirmation }
+                let hello = try gate.friendshipHello(for: candidate, nowMs: timestamp)
+                try PreparedFriendshipPacket.checkRecipient(hello, candidate: candidate, pins: pins)
+                try PreparedFriendshipPacket.checkAge(updatedAt, now: timestamp)
+                guard self.currentRevision() == version else { throw ConsentError.unauthorized }
+                return candidate
+            }
+    }
+
+    private func currentRevision() -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        return revision
+    }
+
+    private func checkStorage(version: UUID) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard version == revision else { throw ConsentError.unauthorized }
+        _ = try checkedStorage()
+    }
+
     private func checkedCurrent(identity: LocalIdentity) throws -> FriendState {
-        guard let current = published, let key = loadedKey, let baseline else { throw FriendStoreError.notLoaded }
+        guard published != nil else { throw FriendStoreError.notLoaded }
         guard identity.nodeId == node, identity.publicFingerprint == fingerprint else { throw ConsentError.unauthorized }
+        return try checkedStorage()
+    }
+
+    private func checkedStorage() throws -> FriendState {
+        guard let current = published, let key = loadedKey, let baseline else { throw FriendStoreError.notLoaded }
         // Caller holds lock; revalidation never creates or rewrites storage.
         do {
             guard try keys.read() == key else { throw FriendStoreError.invalidKey }
