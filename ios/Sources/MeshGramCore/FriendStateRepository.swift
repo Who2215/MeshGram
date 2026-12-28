@@ -217,14 +217,15 @@ public final class FriendStateRepository {
         let timestamp = now()
         let recipient = try greeting(at: timestamp)
         let packet = try prepareLocked(action, expected: expected, identity: identity, recipient: recipient,
-            pins: pins, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: timestamp)
+            candidate: candidate, pins: pins, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: timestamp)
         _ = try greeting(at: now())
         guard state?.records.contains(expected) == true else { throw ConsentError.unauthorized }
         return packet
     }
 
     private func prepareLocked(_ action: FriendPacket.Action, expected: FriendRecord, identity: LocalIdentity,
-                               recipient: HelloPacket, pins: ContactBook, ownAlias: String,
+                               recipient: HelloPacket, candidate: ContactConfirmationGate.Candidate,
+                               pins: ContactBook, ownAlias: String,
                                ownAvatarData: String, now: Int64) throws -> PreparedFriendshipPacket {
         lock.lock(); defer { lock.unlock() }
         let current = try checkedCurrent(identity: identity)
@@ -232,7 +233,7 @@ public final class FriendStateRepository {
             throw ConsentError.unauthorized
         }
         return try PreparedFriendshipPacket.make(action, state: current, identity: identity, recipient: recipient,
-            pins: pins, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: now)
+            candidate: candidate, pins: pins, ownAlias: ownAlias, ownAvatarData: ownAvatarData, now: now)
     }
 
     private func checkedCurrent(identity: LocalIdentity) throws -> FriendState {

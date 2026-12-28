@@ -787,6 +787,117 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         XCTAssertEqual(payload.inviteToken, ""); XCTAssertEqual(payload.alias, alias)
         XCTAssertEqual(f.blobs.writes, writes); XCTAssertEqual(f.keys.creations, 1)
     }
+    private func queue(_ packet: PreparedFriendshipPacket, limit: Int = 20) throws -> FriendshipWriteQueue {
+        try FriendshipWriteQueue(packet: packet, frameKey: 0x01020304, maximumWriteLength: limit, now: 10)
+    }
+
+    func testQueueSerializesRequestAndAcceptanceWithoutChangingStoredIntent() throws {
+        for action in [FriendPacket.Action.request, .accept] {
+            let f = try fixture(), link = try TestLink(f, now: now)
+            if action == .accept {
+                let pending = try pendingDecision(f)
+                _ = try f.repo.accept(pending, identity: f.owner, contacts: RequestPins(f), ownerConfirmed: true, now: now)
+            }
+            let writes = f.blobs.writes, stored = f.blobs.value
+            let packet = try prepare(f, action: action, link: link)
+            let q = try queue(packet, limit: 512)
+            var assembler = FrameAssembler(), assembled: Data?
+            var count = 0
+            while let write = try q.takeNext(current: link.candidate, now: 10) {
+                XCTAssertEqual(write.sequence, count)
+                XCTAssertLessThanOrEqual(write.data.count, 20)
+                XCTAssertNil(try q.takeNext(current: link.candidate, now: 10))
+                XCTAssertNil(assembled)
+                assembled = try assembler.receive(write.data, now: 10)
+                XCTAssertTrue(try q.acknowledge(write, current: link.candidate, succeeded: true, now: 10))
+                count += 1
+            }
+            XCTAssertGreaterThan(count, 1)
+            XCTAssertEqual(q.state, .completed)
+            XCTAssertNil(q.deadline)
+            XCTAssertEqual(assembled, packet.wireData)
+            XCTAssertEqual(try decode(packet, f).action, action)
+            XCTAssertEqual(f.blobs.writes, writes)
+            XCTAssertEqual(f.blobs.value, stored)
+        }
+    }
+
+    func testQueueLosingLinkDuringOrBetweenWritesCannotResume() throws {
+        let f = try fixture(), link = try TestLink(f, now: now)
+        let packet = try prepare(f, link: link)
+        for connectedAtResponse in [true, false] {
+            let q = try queue(packet)
+            let write = try XCTUnwrap(q.takeNext(current: link.candidate, now: 10))
+            let current = connectedAtResponse ? link.candidate : nil
+            XCTAssertEqual(try q.acknowledge(write, current: current, succeeded: true, now: 11), connectedAtResponse)
+            if connectedAtResponse { XCTAssertNil(try q.takeNext(current: nil, now: 12)) }
+            XCTAssertEqual(q.state, .cancelled)
+            XCTAssertFalse(try q.acknowledge(write, current: link.candidate, succeeded: true, now: 13))
+            XCTAssertNil(try q.takeNext(current: link.candidate, now: 13))
+            XCTAssertNil(q.deadline)
+        }
+    }
+
+    func testQueueRejectsNewObservationEvenForSamePeripheralAndKeys() throws {
+        let f = try fixture(), link = try TestLink(f, now: now)
+        let packet = try prepare(f, link: link)
+        let next = try TestLink(f, now: now, peer: link.candidate.peerId)
+        let before = try queue(packet), waiting = try queue(packet)
+        XCTAssertNil(try before.takeNext(current: next.candidate, now: 10))
+        XCTAssertEqual(before.state, .cancelled)
+        let write = try XCTUnwrap(waiting.takeNext(current: link.candidate, now: 10))
+        XCTAssertFalse(try waiting.acknowledge(write, current: next.candidate, succeeded: true, now: 11))
+        XCTAssertEqual(waiting.state, .cancelled)
+    }
+
+    func testQueueIgnoresOldAttemptAndDuplicateResponses() throws {
+        let f = try fixture(), link = try TestLink(f, now: now)
+        let packet = try prepare(f, link: link)
+        let old = try queue(packet), q = try queue(packet)
+        let stale = try XCTUnwrap(old.takeNext(current: link.candidate, now: 10))
+        old.cancel()
+        XCTAssertEqual(old.state, .cancelled)
+        let first = try XCTUnwrap(q.takeNext(current: link.candidate, now: 10))
+        XCTAssertFalse(try q.acknowledge(stale, current: link.candidate, succeeded: true, now: 11))
+        XCTAssertEqual(q.state, .waiting)
+        XCTAssertTrue(try q.acknowledge(first, current: link.candidate, succeeded: true, now: 12))
+        let second = try XCTUnwrap(q.takeNext(current: link.candidate, now: 12))
+        XCTAssertFalse(try q.acknowledge(first, current: link.candidate, succeeded: false, now: 13))
+        XCTAssertTrue(try q.acknowledge(second, current: link.candidate, succeeded: true, now: 13))
+        XCTAssertEqual(try q.takeNext(current: link.candidate, now: 13)?.sequence, 2)
+    }
+
+    func testQueueRejectedResponseStopsWithoutRetry() throws {
+        let f = try fixture(), link = try TestLink(f, now: now)
+        let q = try queue(prepare(f, link: link))
+        let first = try XCTUnwrap(q.takeNext(current: link.candidate, now: 10))
+        XCTAssertThrowsError(try q.acknowledge(first, current: link.candidate, succeeded: false, now: 11)) {
+            guard case HelloWriteQueue.WriteError.rejected = $0 else { return XCTFail("Неожиданная ошибка") }
+        }
+        XCTAssertEqual(q.state, .failed)
+        XCTAssertNil(q.deadline)
+        XCTAssertFalse(try q.acknowledge(first, current: link.candidate, succeeded: true, now: 12))
+        XCTAssertNil(try q.takeNext(current: link.candidate, now: 12))
+    }
+
+    func testQueueEnforcesShortWritesAndBothDeadlines() throws {
+        let f = try fixture(), link = try TestLink(f, now: now)
+        let packet = try prepare(f, link: link)
+        XCTAssertThrowsError(try queue(packet, limit: 19))
+        let q = try queue(packet)
+        XCTAssertEqual(q.deadline, 40)
+        let first = try XCTUnwrap(q.takeNext(current: link.candidate, now: 10))
+        XCTAssertEqual(q.deadline, 15)
+        XCTAssertTrue(q.expire(now: 15))
+        XCTAssertFalse(try q.acknowledge(first, current: link.candidate, succeeded: true, now: 15))
+        XCTAssertEqual(q.state, .failed)
+        let late = try queue(packet)
+        let last = try XCTUnwrap(late.takeNext(current: link.candidate, now: 39))
+        XCTAssertEqual(late.deadline, 40)
+        XCTAssertThrowsError(try late.acknowledge(last, current: link.candidate, succeeded: true, now: 40))
+        XCTAssertEqual(late.state, .failed)
+    }
+
     func testReprepareUsesNewFrameNonceAndCipherButSameLogicalIntentWithoutWrites() throws {
         let f = try fixture(), a = try prepare(f), b = try prepare(f)
         let first = try JSONDecoder().decode(SecureMessagePacket.self, from: a.wireData)
@@ -825,8 +936,9 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         let forged = try JSONDecoder().decode(HelloPacket.self, from: JSONSerialization.data(withJSONObject: object))
         XCTAssertThrowsError(try TestLink(f, now: now, hello: forged))
         let state = try XCTUnwrap(f.repo.state)
+        let link = try TestLink(f, now: now)
         XCTAssertThrowsError(try PreparedFriendshipPacket.make(.request, state: state, identity: f.owner,
-            recipient: forged, pins: f.pins, ownAlias: alias, ownAvatarData: "", now: now))
+            recipient: forged, candidate: link.candidate, pins: f.pins, ownAlias: alias, ownAvatarData: "", now: now))
         XCTAssertNotNil(f.repo.state); XCTAssertEqual(f.blobs.writes, 2)
     }
     func testBlockedAndAcceptedRecordsCannotPrepareNewRequest() throws {
@@ -844,11 +956,12 @@ final class PreparedFriendshipPacketTests: XCTestCase {
     }
     func testAgeLimitsFutureToleranceAndOverflowFailClosed() throws {
         let f = try fixture()
+        let link = try TestLink(f, now: now)
         let state = try XCTUnwrap(f.repo.state)
         // Isolate record age from the much shorter lifetime of a nearby greeting.
         for time in [Int64.min, 0, Int64.max, now - 300_001, now + FriendState.requestLifetimeMs + 1] {
             XCTAssertThrowsError(try PreparedFriendshipPacket.make(.request, state: state, identity: f.owner,
-                recipient: f.hello, pins: f.pins, ownAlias: alias, ownAvatarData: "", now: time))
+                recipient: f.hello, candidate: link.candidate, pins: f.pins, ownAlias: alias, ownAvatarData: "", now: time))
         }
         for time in [now - 300_000, now + FriendState.requestLifetimeMs] {
             let hello = try PacketCrypto.makeHello(identity: f.remote, createdAtMs: time)
@@ -894,8 +1007,10 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         let ownHello = try PacketCrypto.makeHello(identity: f.owner, createdAtMs: now)
         XCTAssertThrowsError(try TestLink(f, now: now, hello: ownHello))
         let state = try XCTUnwrap(f.repo.state)
+        let link = try TestLink(f, now: now)
         XCTAssertThrowsError(try PreparedFriendshipPacket.make(.request, state: state, identity: f.owner,
-            recipient: ownHello, pins: ContactBook(contacts: [pin(f.owner)]), ownAlias: alias, ownAvatarData: "", now: now))
+            recipient: ownHello, candidate: link.candidate, pins: ContactBook(contacts: [pin(f.owner)]),
+            ownAlias: alias, ownAvatarData: "", now: now))
         XCTAssertNotNil(f.repo.state); XCTAssertEqual(f.blobs.writes, 2)
     }
     func testPrepareWaitsForConcurrentBlockReadbackAndCannotEscapeBlockedState() throws {
