@@ -439,6 +439,22 @@ struct FriendshipPane: View {
                             if let action = record.connectionCheckAction {
                                 Button("Проверить соединение") { checkConnection(to: record, action: action) }
                                     .accessibilityIdentifier("friendship.checkConnection")
+#if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
+                                if action == .request, record.canCancelLocalRequest,
+                                   ProcessInfo.processInfo.arguments.contains("-MeshGramTestPeer"),
+                                   SimulatedPreviewPeer.matches(record) {
+                                    Button("Отправить в симуляторе") {
+                                        guard scenePhase == .active else { return }
+                                        do {
+                                            try model.sendTestRequest(record)
+                                            confirmation = .connection("Симулятор собрал и расшифровал заявку. На другие устройства она не отправлялась.")
+                                        } catch {
+                                            confirmation = .connection("Не удалось проверить отправку в симуляторе.")
+                                        }
+                                    }
+                                    .accessibilityIdentifier("fixture.sendRequest")
+                                }
+#endif
                             }
                             if record.incomingId != nil && !record.accepted {
                                 Button("Принять заявку на этом iPhone") { confirmation = .accept(record) }
@@ -515,6 +531,29 @@ struct FriendshipPane: View {
 
 #if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
 private extension FriendshipModel {
+    func sendTestRequest(_ record: FriendRecord) throws {
+        guard ProcessInfo.processInfo.arguments.contains("-MeshGramTestPeer"),
+              SimulatedPreviewPeer.matches(record), record.canCancelLocalRequest,
+              state?.records.contains(record) == true, let repository else { throw ConsentError.unauthorized }
+        let owner = try verifiedOwner()
+        let (gate, candidate) = try SimulatedPreviewPeer.connection(for: record, owner: identity)
+        let link = SimulatedRequestLink(gate: gate)
+        let clock = { Int64(Date().timeIntervalSince1970 * 1000) }
+        do {
+            let queue = try repository.prepareFriendshipTransfer(.request, expected: record, identity: owner,
+                candidate: candidate, contacts: ContactKeychainStore(), ownAlias: "Участник",
+                frameKey: .random(in: 1...UInt32.max), maximumWriteLength: 188, now: clock, activeGate: link.activeGate)
+            let driver = FriendshipWriteDriver(queue: queue, transport: link, now: clock)
+            driver.start()
+            if let error = driver.failure { throw error }
+            guard driver.state == .completed, let data = link.packet else { throw MeshProtocolError.invalidFrame }
+            try SimulatedPreviewPeer.verifyRequest(data, from: identity, expected: record)
+        } catch {
+            if repository.state == nil { reload() }
+            throw error
+        }
+    }
+
     func receiveTestRequest() {
         do {
             let owner = try verifiedOwner()
@@ -528,6 +567,25 @@ private extension FriendshipModel {
             receiveFriendship(packet, ownIdentity: owner, pins: pins)
         } catch {
             status = "Не удалось подготовить тестовую заявку."
+        }
+    }
+}
+
+// One synchronous, in-memory attempt. A write acknowledgement does not verify the request.
+private final class SimulatedRequestLink: FriendshipWriteTransport {
+    private let gate: ContactConfirmationGate
+    private var assembler = FrameAssembler()
+    private(set) var packet: Data?
+
+    init(gate: ContactConfirmationGate) { self.gate = gate }
+    func activeGate() -> ContactConfirmationGate? { gate }
+    func write(_ data: Data, reply: @escaping (Bool) -> Void) {
+        guard packet == nil else { reply(false); return }
+        do {
+            packet = try assembler.receive(data)
+            reply(true)
+        } catch {
+            reply(false)
         }
     }
 }
@@ -549,8 +607,8 @@ private final class SimulatedPreviewPeer: PreviewPeer {
         sender.nodeId == record.nodeId && sender.publicFingerprint == record.fingerprint
     }
 
-    static func check(_ action: FriendPacket.Action, record: FriendRecord, model: FriendshipModel,
-                      owner: NearbyScanner.PublicIdentity, alias: String) throws {
+    static func connection(for record: FriendRecord, owner: NearbyScanner.PublicIdentity) throws
+        -> (ContactConfirmationGate, ContactConfirmationGate.Candidate) {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let pins = try ContactPins.load(from: ContactKeychainStore())
         var observed = ContactConfirmationGate()
@@ -559,8 +617,24 @@ private final class SimulatedPreviewPeer: PreviewPeer {
         guard let candidate = observed.friendshipCandidate(for: record, pins: pins, nowMs: now) else {
             throw ContactPinError.staleConfirmation
         }
+        return (observed, candidate)
+    }
+
+    static func check(_ action: FriendPacket.Action, record: FriendRecord, model: FriendshipModel,
+                      owner: NearbyScanner.PublicIdentity, alias: String) throws {
+        let (observed, candidate) = try connection(for: record, owner: owner)
         _ = try model.prepareFriendship(action, expected: record, candidate: candidate,
                                        ownAlias: alias, ownAvatarData: "", activeGate: { observed })
+    }
+
+    static func verifyRequest(_ data: Data, from owner: NearbyScanner.PublicIdentity, expected: FriendRecord) throws {
+        let packet = try JSONDecoder().decode(SecureMessagePacket.self, from: data)
+        let clear = try PacketCrypto.decrypt(packet, identity: sender, trustedNodeId: owner.nodeId,
+                                             trustedFingerprint: owner.fingerprint)
+        let request = try JSONDecoder().decode(FriendPacket.self, from: clear)
+        guard request.action == .request, request.requestId == expected.outgoingId,
+              request.inviteToken == expected.outgoingInviteToken, request.alias == "Участник",
+              request.avatarData.isEmpty else { throw ConsentError.invalidPayload }
     }
 
     static func request(hello: HelloPacket, recipient: NearbyScanner.PublicIdentity, pins: ContactBook,

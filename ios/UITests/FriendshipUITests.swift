@@ -332,6 +332,28 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
+    private func simulatedSendButton(in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label == %@", "Отправить в симуляторе")).firstMatch
+    }
+
+    @MainActor
+    private func simulateRequest(in app: XCUIApplication) {
+        let button = simulatedSendButton(in: app)
+        reveal(button, in: app)
+        button.tap()
+        let result = app.alerts["Проверка соединения"]
+        XCTAssertTrue(result.waitForExistence(timeout: 10))
+        let expected = "Симулятор собрал и расшифровал заявку. На другие устройства она не отправлялась."
+        XCTAssertTrue(result.staticTexts.matching(NSPredicate(format: "label == %@", expected)).firstMatch.exists)
+        let picture = XCTAttachment(screenshot: app.screenshot())
+        picture.name = "friendship-simulated-request"
+        picture.lifetime = .keepAlways
+        add(picture)
+        result.buttons["Понятно"].tap()
+        XCTAssertFalse(result.exists)
+    }
+
+    @MainActor
     private func checkConnection(in app: XCUIApplication, expected: String, screenshot: String? = nil) {
         let button = connectionButton(in: app)
         reveal(button, in: app)
@@ -378,6 +400,7 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertTrue(incoming.waitForExistence(timeout: 10))
         XCTAssertFalse(deliver.exists)
         XCTAssertFalse(connectionButton(in: app).exists)
+        XCTAssertFalse(simulatedSendButton(in: app).exists)
         @MainActor
         func openDecision() {
             XCTAssertTrue(incoming.exists)
@@ -409,6 +432,7 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["friendship.status"].label.contains("Ответ собеседнику не отправлен"))
         checkConnection(in: app, expected: "На момент проверки соединение было готово. Ответ не отправлен.",
                         screenshot: "friendship-reply-ready")
+        XCTAssertFalse(simulatedSendButton(in: app).exists)
         XCTAssertEqual(friend.count, 1)
 
         app.terminate(); app.launch()
@@ -476,6 +500,9 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertFalse(app.buttons["friendship.accept"].exists)
         checkConnection(in: app, expected: "На момент проверки соединение было готово. Заявка не отправлена.")
         XCTAssertEqual(pending.count, 1)
+        simulateRequest(in: app)
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertFalse(app.buttons["friendship.accept"].exists)
 
         reveal(preview, in: app)
         preview.tap()
@@ -518,6 +545,7 @@ final class FriendshipUITests: XCTestCase {
         reload.tap()
         reveal(empty, in: app, towardTop: true)
         XCTAssertFalse(cancelRequest.exists)
+        XCTAssertFalse(simulatedSendButton(in: app).exists)
         reveal(preview, in: app)
         preview.tap()
         openRequest()
@@ -530,8 +558,8 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertEqual(pending.count, 1)
         XCTAssertFalse(app.buttons["friendship.accept"].exists)
         checkConnection(in: app,
-                        expected: "Не удалось подтвердить связь. Откройте приложение на обоих устройствах и нажмите «Найти устройства рядом». Ничего не отправлено.",
-                        screenshot: "friendship-request-disconnected")
+                        expected: "Не удалось подтвердить связь. Откройте приложение на обоих устройствах и нажмите «Найти устройства рядом». Ничего не отправлено.")
+        XCTAssertFalse(simulatedSendButton(in: app).exists)
         XCTAssertEqual(pending.count, 1)
 
         let block = app.buttons.matching(NSPredicate(format: "label == %@", "Заблокировать на этом iPhone")).firstMatch
@@ -561,6 +589,7 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertFalse(pending.firstMatch.exists)
         XCTAssertFalse(connectionButton(in: app).exists)
         XCTAssertFalse(cancelRequest.exists)
+        XCTAssertFalse(simulatedSendButton(in: app).exists)
         XCTAssertFalse(block.exists)
 
         app.terminate(); app.launch()

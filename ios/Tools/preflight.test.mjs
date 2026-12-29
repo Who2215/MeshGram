@@ -214,6 +214,13 @@ test('only the simulator test build can offer a synthetic invitation peer', () =
   assert.match(source, /fixture-retry\.invite/);
   assert.match(source, /fixture\.incoming/);
   assert.match(source, /receiveFriendship\(packet, ownIdentity: owner, pins: pins\)/);
+  assert.match(source, /fixture\.sendRequest/);
+  assert.match(source, /prepareFriendshipTransfer\(\.request,/);
+  assert.match(source, /SimulatedPreviewPeer\.verifyRequest\(data, from: identity, expected: record\)/);
+  assert.doesNotMatch(normal, /SimulatedRequestLink|sendTestRequest|Отправить в симуляторе|Симулятор собрал/);
+  const check = source.slice(source.indexOf('private func checkConnection('), source.indexOf('var body:', source.indexOf('private func checkConnection(')));
+  assert.match(check, /prepareCheck\(to: record/);
+  assert.doesNotMatch(check, /sendTestRequest|prepareFriendshipTransfer|FriendshipWriteDriver|writeValue/);
   assert.doesNotMatch(normal, /SimulatedPreviewPeer|simulatedPeer|MeshGramTestPeer|fixture[.-]|MESHGRAM_UI_TESTS|temporaryDirectory|receiveTestRequest|Получить тестовую заявку/);
   assert.match(normal, /private var peer: any PreviewPeer \{\s*return scanner\s*\}/);
 });
