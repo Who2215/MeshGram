@@ -332,21 +332,24 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
-    private func simulatedSendButton(in app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label == %@", "Отправить в симуляторе")).firstMatch
+    private func simulatedSendButton(in app: XCUIApplication, reply: Bool = false) -> XCUIElement {
+        let label = reply ? "Отправить ответ в симуляторе" : "Отправить в симуляторе"
+        return app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
     }
 
     @MainActor
-    private func simulateRequest(in app: XCUIApplication) {
-        let button = simulatedSendButton(in: app)
+    private func simulateTransfer(in app: XCUIApplication, reply: Bool) {
+        let button = simulatedSendButton(in: app, reply: reply)
         reveal(button, in: app)
         button.tap()
         let result = app.alerts["Проверка соединения"]
         XCTAssertTrue(result.waitForExistence(timeout: 10))
-        let expected = "Симулятор собрал и расшифровал заявку. На другие устройства она не отправлялась."
+        let expected = reply
+            ? "Симулятор расшифровал ответ и сверил его с заявкой. На другие устройства ответ не отправлялся."
+            : "Симулятор собрал и расшифровал заявку. На другие устройства она не отправлялась."
         XCTAssertTrue(result.staticTexts.matching(NSPredicate(format: "label == %@", expected)).firstMatch.exists)
         let picture = XCTAttachment(screenshot: app.screenshot())
-        picture.name = "friendship-simulated-request"
+        picture.name = reply ? "friendship-simulated-reply" : "friendship-simulated-request"
         picture.lifetime = .keepAlways
         add(picture)
         result.buttons["Понятно"].tap()
@@ -354,7 +357,7 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
-    private func checkConnection(in app: XCUIApplication, expected: String, screenshot: String? = nil) {
+    private func checkConnection(in app: XCUIApplication, expected: String) {
         let button = connectionButton(in: app)
         reveal(button, in: app)
         button.tap()
@@ -362,12 +365,6 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertTrue(result.waitForExistence(timeout: 5))
         XCTAssertTrue(result.staticTexts.matching(NSPredicate(format: "label == %@", expected)).firstMatch.exists)
         XCTAssertEqual(result.buttons.count, 1)
-        if let screenshot {
-            let picture = XCTAttachment(screenshot: app.screenshot())
-            picture.name = screenshot
-            picture.lifetime = .keepAlways
-            add(picture)
-        }
         result.buttons["Понятно"].tap()
         XCTAssertFalse(result.exists)
     }
@@ -398,6 +395,8 @@ final class FriendshipUITests: XCTestCase {
         let accept = app.buttons.matching(NSPredicate(format: "label == %@", "Принять заявку на этом iPhone")).firstMatch
         let alert = app.alerts["Принять заявку на этом iPhone?"]
         XCTAssertTrue(incoming.waitForExistence(timeout: 10))
+        let sendReply = simulatedSendButton(in: app, reply: true)
+        XCTAssertFalse(sendReply.exists)
         XCTAssertFalse(deliver.exists)
         XCTAssertFalse(connectionButton(in: app).exists)
         XCTAssertFalse(simulatedSendButton(in: app).exists)
@@ -430,9 +429,12 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertFalse(incoming.exists)
         XCTAssertFalse(accept.exists)
         XCTAssertTrue(app.staticTexts["friendship.status"].label.contains("Ответ собеседнику не отправлен"))
-        checkConnection(in: app, expected: "На момент проверки соединение было готово. Ответ не отправлен.",
-                        screenshot: "friendship-reply-ready")
+        XCTAssertTrue(sendReply.waitForExistence(timeout: 5))
+        checkConnection(in: app, expected: "На момент проверки соединение было готово. Ответ не отправлен.")
         XCTAssertFalse(simulatedSendButton(in: app).exists)
+        XCTAssertTrue(sendReply.exists)
+        simulateTransfer(in: app, reply: true)
+        XCTAssertFalse(sendReply.exists)
         XCTAssertEqual(friend.count, 1)
 
         app.terminate(); app.launch()
@@ -442,6 +444,7 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertFalse(incoming.exists)
         XCTAssertFalse(accept.exists)
         XCTAssertTrue(connectionButton(in: app).exists)
+        XCTAssertFalse(sendReply.exists)
         reveal(invite, in: app)
         invite.tap()
         XCTAssertTrue(issue.waitForExistence(timeout: 10))
@@ -500,7 +503,8 @@ final class FriendshipUITests: XCTestCase {
         XCTAssertFalse(app.buttons["friendship.accept"].exists)
         checkConnection(in: app, expected: "На момент проверки соединение было готово. Заявка не отправлена.")
         XCTAssertEqual(pending.count, 1)
-        simulateRequest(in: app)
+        XCTAssertFalse(simulatedSendButton(in: app, reply: true).exists)
+        simulateTransfer(in: app, reply: false)
         XCTAssertEqual(pending.count, 1)
         XCTAssertFalse(app.buttons["friendship.accept"].exists)
 
