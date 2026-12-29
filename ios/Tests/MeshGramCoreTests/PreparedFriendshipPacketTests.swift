@@ -61,7 +61,10 @@ final class PreparedFriendshipPacketTests: XCTestCase {
             ownAvatarData: avatar, now: { current.time }, activeGate: current.active)
     }
     private func decode(_ prepared: PreparedFriendshipPacket, _ f: Fixture) throws -> FriendPacket {
-        let packet = try JSONDecoder().decode(SecureMessagePacket.self, from: prepared.wireData)
+        try decode(prepared.wireData, f)
+    }
+    private func decode(_ data: Data, _ f: Fixture) throws -> FriendPacket {
+        let packet = try JSONDecoder().decode(SecureMessagePacket.self, from: data)
         let clear = try PacketCrypto.decrypt(packet, identity: f.remote,
             trustedNodeId: f.owner.nodeId, trustedFingerprint: f.owner.publicFingerprint)
         return try JSONDecoder().decode(FriendPacket.self, from: clear)
@@ -1139,5 +1142,157 @@ final class PreparedFriendshipPacketTests: XCTestCase {
         XCTAssertEqual(Set(results.compactMap { $0 as? String }), Set(["blocked", "prepare-rejected"]))
         XCTAssertEqual(f.repo.state?.records.first?.blocked, true)
         XCTAssertEqual(f.blobs.writes, 3); XCTAssertEqual(f.keys.creations, 1)
+    }
+}
+
+extension PreparedFriendshipPacketTests {
+    private final class TestTransport: FriendshipWriteTransport {
+        let link: TestLink
+        var frames: [Data] = []
+        var replies: [(Bool) -> Void] = []
+        var immediate = false
+        var writing = false
+
+        init(_ link: TestLink) { self.link = link }
+        func activeGate() -> ContactConfirmationGate? { link.active() }
+
+        func write(_ data: Data, reply: @escaping (Bool) -> Void) {
+            guard (9...20).contains(data.count) else {
+                XCTFail("Неверная длина короткого фрагмента: \(data.count)")
+                reply(false)
+                return
+            }
+            XCTAssertFalse(writing, "Вложенная запись фрагмента")
+            writing = true
+            defer { writing = false }
+            frames.append(data)
+            replies.append(reply)
+            if immediate { reply(true) }
+        }
+    }
+
+    private func driver(_ f: Fixture, _ transport: TestTransport,
+                        action: FriendPacket.Action = .request) throws -> FriendshipWriteDriver {
+        let link = transport.link
+        let q = try transfer(f, link, RequestPins(f), action: action)
+        return FriendshipWriteDriver(queue: q, transport: transport, now: { link.time })
+    }
+
+    func testDriverSendsRequestAndAcceptanceOneFramePerReply() throws {
+        for action in [FriendPacket.Action.request, .accept] {
+            let f = try fixture(), transport = TestTransport(try TestLink(f, now: now))
+            if action == .accept {
+                let pending = try pendingDecision(f)
+                _ = try f.repo.accept(pending, identity: f.owner, contacts: RequestPins(f), ownerConfirmed: true, now: now)
+            }
+            let writes = f.blobs.writes, attempt = try driver(f, transport, action: action)
+            var assembler = FrameAssembler(), assembled: Data?
+            attempt.start()
+            let first = try XCTUnwrap(transport.frames.first)
+            let total = Int(first[5])
+            XCTAssertGreaterThan(total, 1)
+            for index in 0..<total {
+                attempt.start()
+                XCTAssertEqual(attempt.state, .waiting)
+                XCTAssertEqual(transport.frames.count, index + 1)
+                let frame = try XCTUnwrap(transport.frames.last)
+                XCTAssertEqual(Int(frame[6]), index)
+                XCTAssertNil(assembled)
+                assembled = try assembler.receive(frame, now: 10)
+                let reply = try XCTUnwrap(transport.replies.last)
+                reply(true)
+                reply(false)
+            }
+            XCTAssertEqual(attempt.state, .completed)
+            XCTAssertNil(attempt.failure)
+            XCTAssertNil(attempt.deadline)
+            XCTAssertEqual(transport.frames.count, total)
+            let received = try decode(XCTUnwrap(assembled), f)
+            XCTAssertEqual(received.action, action)
+            XCTAssertEqual(received.requestId, requestId)
+            XCTAssertEqual(received.inviteToken, action == .request ? "peer-invite" : "")
+            XCTAssertEqual(f.blobs.writes, writes)
+        }
+    }
+
+    func testDriverSynchronousRepliesDoNotNestOrRepeatWrites() throws {
+        let f = try fixture(), transport = TestTransport(try TestLink(f, now: now))
+        transport.immediate = true
+        let attempt = try driver(f, transport)
+        attempt.start()
+        attempt.start()
+        XCTAssertEqual(attempt.state, .completed)
+        let first = try XCTUnwrap(transport.frames.first)
+        XCTAssertEqual(transport.frames.map { Int($0[6]) }, Array(0..<Int(first[5])))
+    }
+
+    func testDriverCancelledAttemptCannotAdvanceReplacementOnSameLink() throws {
+        let f = try fixture(), transport = TestTransport(try TestLink(f, now: now))
+        let old = try driver(f, transport)
+        old.start()
+        let stale = try XCTUnwrap(transport.replies.first)
+        old.cancel()
+        let replacement = try driver(f, transport)
+        replacement.start()
+        let current = try XCTUnwrap(transport.replies.last)
+        stale(true)
+        old.start()
+        XCTAssertEqual(old.state, .cancelled)
+        XCTAssertEqual(replacement.state, .waiting)
+        XCTAssertEqual(transport.frames.count, 2)
+        current(true)
+        XCTAssertEqual(transport.frames.map { Int($0[6]) }, [0, 0, 1])
+    }
+
+    func testDriverRejectionAndDeadlineBothSuppressLateSuccess() throws {
+        for rejected in [true, false] {
+            let f = try fixture(), transport = TestTransport(try TestLink(f, now: now))
+            let attempt = try driver(f, transport)
+            attempt.start()
+            let reply = try XCTUnwrap(transport.replies.first)
+            if rejected { reply(false) }
+            else { XCTAssertTrue(attempt.expire(now: try XCTUnwrap(attempt.deadline))) }
+            reply(true)
+            XCTAssertEqual(attempt.state, .failed)
+            XCTAssertNotNil(attempt.failure)
+            XCTAssertNil(attempt.deadline)
+            XCTAssertEqual(transport.frames.count, 1)
+        }
+    }
+
+    func testDriverBlockOrDisconnectWhileWaitingStopsAtFirstFrame() throws {
+        for block in [true, false] {
+            let f = try fixture(), transport = TestTransport(try TestLink(f, now: now))
+            let attempt = try driver(f, transport)
+            attempt.start()
+            let reply = try XCTUnwrap(transport.replies.first)
+            if block { _ = try f.repo.block(displayed(f), identity: f.owner, ownerConfirmed: true) }
+            else { transport.link.connected = false }
+            reply(true)
+            transport.link.connected = true
+            attempt.start()
+            XCTAssertEqual(attempt.state, .cancelled)
+            XCTAssertNotNil(attempt.failure)
+            XCTAssertEqual(transport.frames.count, 1)
+        }
+    }
+
+    func testDriverAndTransportDoNotKeepEachOtherAlive() throws {
+        let f = try fixture()
+        var transport: TestTransport? = TestTransport(try TestLink(f, now: now))
+        var attempt: FriendshipWriteDriver? = try driver(f, XCTUnwrap(transport))
+        weak var owner = attempt
+        attempt?.start()
+        let late = try XCTUnwrap(transport?.replies.first)
+        attempt = nil
+        XCTAssertNil(owner)
+        late(true)
+        XCTAssertEqual(transport?.frames.count, 1)
+        let next = try driver(f, XCTUnwrap(transport))
+        next.start()
+        let response = try XCTUnwrap(transport?.replies.last)
+        transport = nil
+        response(true)
+        XCTAssertEqual(next.state, .cancelled)
     }
 }
