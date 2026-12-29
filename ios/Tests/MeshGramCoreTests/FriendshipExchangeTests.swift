@@ -150,13 +150,59 @@ final class FriendshipExchangeTests: XCTestCase {
         XCTAssertTrue(try issuer.reopen().records.isEmpty)
     }
 
-    func testExchangeDelayedAnswerCannotAcceptReplacementRequest() throws {
+    private func pendingAnswer() throws -> (Peer, Peer, FriendRecord, SecureMessagePacket) {
         let (sender, issuer, packet) = try pending()
-        let old = try XCTUnwrap(sender.repo.state?.records.first)
+        let outgoing = try XCTUnwrap(sender.repo.state?.records.first)
         XCTAssertEqual(try issuer.receive(packet, at: now), .changed)
         let incoming = try XCTUnwrap(issuer.repo.state?.records.first)
-        _ = try issuer.repo.accept(incoming, identity: issuer.identity, contacts: issuer, ownerConfirmed: true, now: now)
+        let accepted = try issuer.repo.accept(incoming, identity: issuer.identity, contacts: issuer,
+                                              ownerConfirmed: true, now: now)
+        XCTAssertEqual(accepted.outcome, .changed)
         let answer = try send(.accept, from: issuer, to: sender)
+        return (sender, issuer, outgoing, answer)
+    }
+
+    func testExchangeBlockBeforeDeliveryRejectsAnswerAcrossReopening() throws {
+        let (sender, issuer, outgoing, answer) = try pendingAnswer()
+        let remote = try issuer.reopen()
+        XCTAssertTrue(remote.isFriend(sender.identity.nodeId, fingerprint: sender.identity.publicFingerprint))
+        let blocked = try sender.repo.block(outgoing, identity: sender.identity, ownerConfirmed: true)
+        XCTAssertEqual(blocked.outcome, .changed)
+        let record = try XCTUnwrap(blocked.state.records.first)
+        XCTAssertTrue(record.blocked)
+        XCTAssertFalse(record.accepted)
+        XCTAssertNil(record.outgoingId)
+        XCTAssertTrue(record.outgoingInviteToken.isEmpty)
+        let writes = sender.blobs.writes
+        XCTAssertEqual(try sender.receive(answer, at: now + 1), .rejected)
+        XCTAssertEqual(try sender.reopen(), blocked.state)
+        XCTAssertEqual(try sender.receive(answer, at: now + 2), .rejected)
+        XCTAssertEqual(sender.blobs.writes, writes)
+        XCTAssertEqual(try sender.reopen(), blocked.state)
+        XCTAssertEqual(try issuer.reopen(), remote)
+    }
+
+    func testExchangeAnswerBeforeBlockRequiresFreshConfirmationAndReplayCannotRestoreFriendship() throws {
+        let (sender, issuer, outgoing, answer) = try pendingAnswer()
+        XCTAssertEqual(try sender.receive(answer, at: now + 1), .changed)
+        let accepted = try sender.reopen()
+        XCTAssertTrue(accepted.isFriend(issuer.identity.nodeId, fingerprint: issuer.identity.publicFingerprint))
+        let writes = sender.blobs.writes
+        XCTAssertEqual(try sender.repo.block(outgoing, identity: sender.identity, ownerConfirmed: true).outcome, .rejected)
+        XCTAssertEqual(sender.blobs.writes, writes)
+        XCTAssertEqual(try sender.reopen(), accepted)
+        let current = try XCTUnwrap(accepted.records.first)
+        let blocked = try sender.repo.block(current, identity: sender.identity, ownerConfirmed: true)
+        XCTAssertEqual(blocked.outcome, .changed)
+        XCTAssertEqual(try sender.reopen().records.first?.blocked, true)
+        XCTAssertEqual(try sender.receive(answer, at: now + 2), .rejected)
+        XCTAssertEqual(sender.blobs.writes, writes + 1)
+        XCTAssertEqual(try sender.reopen(), blocked.state)
+        XCTAssertTrue(try issuer.reopen().isFriend(sender.identity.nodeId, fingerprint: sender.identity.publicFingerprint))
+    }
+
+    func testExchangeDelayedAnswerCannotAcceptReplacementRequest() throws {
+        let (sender, issuer, old, answer) = try pendingAnswer()
         _ = try sender.repo.cancelLocalRequest(old, identity: sender.identity, ownerConfirmed: true)
         let replacement = try request(from: sender, invitedBy: issuer)
         XCTAssertNotEqual(old.outgoingId, replacement.outgoingId)
