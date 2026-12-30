@@ -41,6 +41,7 @@ final class FriendshipModel: ObservableObject {
     private var parent: URL?
 #if targetEnvironment(simulator) && MESHGRAM_UI_TESTS
     @Published private var simulatedIncomingID: String?
+    @Published private var simulatedOutgoingID: String?
 #endif
 
     init(identity: NearbyScanner.PublicIdentity, identityIsCurrent: @escaping @MainActor () -> Bool) {
@@ -457,6 +458,13 @@ struct FriendshipPane: View {
                                     }
                                     .accessibilityIdentifier(action == .accept ? "fixture.sendReply" : "fixture.sendRequest")
                                 }
+                                if model.canReceiveTestReply(for: record) {
+                                    Button("Получить тестовый ответ") {
+                                        guard scenePhase == .active else { return }
+                                        model.receiveTestReply(for: record)
+                                    }
+                                    .accessibilityIdentifier("fixture.receiveReply")
+                                }
 #endif
                             }
                             if record.incomingId != nil && !record.accepted {
@@ -560,10 +568,34 @@ private extension FriendshipModel {
             if let error = driver.failure { throw error }
             guard driver.state == .completed, let data = link.packet else { throw MeshProtocolError.invalidFrame }
             try SimulatedPreviewPeer.verify(data, from: identity, action: action, expected: record)
+            if action == .request { simulatedOutgoingID = record.outgoingId }
             if action == .accept { simulatedIncomingID = nil }
         } catch {
             if repository.state == nil { reload() }
             throw error
+        }
+    }
+
+    func canReceiveTestReply(for record: FriendRecord) -> Bool {
+        canSimulate(.request, for: record) && simulatedOutgoingID == record.outgoingId
+    }
+
+    func receiveTestReply(for record: FriendRecord) {
+        do {
+            guard canReceiveTestReply(for: record), state?.records.contains(record) == true,
+                  let requestID = simulatedOutgoingID else { throw ConsentError.unauthorized }
+            let owner = try verifiedOwner()
+            let pins = try ContactPins.load(from: ContactKeychainStore())
+            let now = Int64(Date().timeIntervalSince1970 * 1000)
+            let hello = try PacketCrypto.makeHello(identity: owner, createdAtMs: now)
+            let packet = try SimulatedPreviewPeer.reply(to: requestID, hello: hello, recipient: identity,
+                                                        pins: pins, now: now)
+            receiveFriendship(packet, ownIdentity: owner, pins: pins)
+            if state?.isFriend(record.nodeId, fingerprint: record.fingerprint) == true {
+                simulatedOutgoingID = nil
+            }
+        } catch {
+            status = "Не удалось получить тестовый ответ."
         }
     }
 
@@ -661,14 +693,25 @@ private final class SimulatedPreviewPeer: PreviewPeer {
         }
     }
 
-    static func request(hello: HelloPacket, recipient: NearbyScanner.PublicIdentity, pins: ContactBook,
-                        inviteToken: String, now: Int64) throws -> (SecureMessagePacket, String) {
+    private static func encrypt(_ body: FriendPacket, hello: HelloPacket, recipient: NearbyScanner.PublicIdentity,
+                                pins: ContactBook, now: Int64) throws -> SecureMessagePacket {
         guard pins.match(nodeId: sender.nodeId, fingerprint: sender.publicFingerprint) == .confirmed
         else { throw ConsentError.unauthorized }
+        return try PacketCrypto.encrypt(JSONEncoder().encode(body), identity: sender, recipient: hello,
+            trustedNodeId: recipient.nodeId, trustedFingerprint: recipient.fingerprint, createdAtMs: now)
+    }
+
+    static func reply(to requestID: String, hello: HelloPacket, recipient: NearbyScanner.PublicIdentity,
+                      pins: ContactBook, now: Int64) throws -> SecureMessagePacket {
+        let body = try FriendPacket(action: .accept, requestId: requestID, alias: "Тестовый узел")
+        return try encrypt(body, hello: hello, recipient: recipient, pins: pins, now: now)
+    }
+
+    static func request(hello: HelloPacket, recipient: NearbyScanner.PublicIdentity, pins: ContactBook,
+                        inviteToken: String, now: Int64) throws -> (SecureMessagePacket, String) {
         let body = try FriendPacket(action: .request, requestId: UUID().uuidString.lowercased(),
                                     alias: "Тестовый узел", inviteToken: inviteToken)
-        let packet = try PacketCrypto.encrypt(JSONEncoder().encode(body), identity: sender, recipient: hello,
-            trustedNodeId: recipient.nodeId, trustedFingerprint: recipient.fingerprint, createdAtMs: now)
+        let packet = try encrypt(body, hello: hello, recipient: recipient, pins: pins, now: now)
         return (packet, body.requestId)
     }
 

@@ -216,6 +216,12 @@ test('only the simulator test build can offer a synthetic invitation peer', () =
   assert.match(source, /receiveFriendship\(packet, ownIdentity: owner, pins: pins\)/);
   assert.match(source, /fixture\.sendRequest/);
   assert.match(source, /fixture\.sendReply/);
+  assert.match(source, /fixture\.receiveReply/);
+  assert.match(source, /simulatedOutgoingID == record\.outgoingId/);
+  const reply = source.slice(source.indexOf('func receiveTestReply('), source.indexOf('func receiveTestRequest('));
+  assert.match(reply, /SimulatedPreviewPeer\.reply\(to: requestID/);
+  assert.match(reply, /receiveFriendship\(packet, ownIdentity: owner, pins: pins\)/);
+  assert.doesNotMatch(normal, /simulatedOutgoingID|receiveTestReply|Получить тестовый ответ/);
   assert.match(source, /prepareFriendshipTransfer\(action, expected: record,/);
   assert.match(source, /SimulatedPreviewPeer\.verify\(data, from: identity, action: action, expected: record\)/);
   assert.match(source, /simulatedIncomingID == record\.incomingId/);

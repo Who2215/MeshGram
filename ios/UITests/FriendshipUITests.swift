@@ -217,6 +217,50 @@ final class FriendshipUITests: XCTestCase {
         reload.tap()
         requireStatus("список прочитан", in: app)
         XCTAssertTrue(app.staticTexts["Список друзей пока пуст"].exists)
+        app.terminate()
+        tryInitiatorExchange()
+    }
+
+    @MainActor
+    private func tryInitiatorExchange() {
+        let app = launchRussianApp(testPeer: true)
+        requireStatus("список прочитан", in: app)
+        let fingerprint = confirmSimulatedSender(in: app)
+        let retry = app.buttons["preview.retry"]
+        reveal(retry, in: app)
+        retry.tap()
+        let prepare = app.buttons["fixture.pinned"]
+        XCTAssertTrue(prepare.waitForExistence(timeout: 10))
+        prepare.tap()
+        app.buttons["preview.request"].tap()
+        let alert = app.alerts["Сохранить заявку на этом iPhone?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", fingerprint)).firstMatch.exists)
+        alert.buttons["Сохранить"].tap()
+
+        let pending = app.staticTexts.matching(NSPredicate(format: "label == %@", "Заявка не отправлена")).firstMatch
+        let receive = app.buttons.matching(NSPredicate(format: "label == %@", "Получить тестовый ответ")).firstMatch
+        let friends = app.staticTexts.matching(NSPredicate(format: "label == %@", "Друг"))
+        reveal(pending, in: app, towardTop: true)
+        XCTAssertFalse(receive.exists)
+        simulateTransfer(in: app, reply: false, capture: false)
+        XCTAssertTrue(pending.exists)
+        XCTAssertEqual(friends.count, 0)
+        reveal(receive, in: app)
+        receive.tap()
+        XCTAssertTrue(friends.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(pending.exists)
+        XCTAssertFalse(receive.exists)
+        XCTAssertFalse(simulatedSendButton(in: app).exists)
+        app.terminate()
+
+        let restored = launchRussianApp()
+        requireStatus("список прочитан", in: restored)
+        let saved = restored.staticTexts.matching(NSPredicate(format: "label == %@", "Друг"))
+        reveal(saved.firstMatch, in: restored)
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertFalse(connectionButton(in: restored).exists)
+        XCTAssertFalse(restored.buttons.matching(NSPredicate(format: "label == %@", "Получить тестовый ответ")).firstMatch.exists)
     }
 
     @MainActor
@@ -338,7 +382,7 @@ final class FriendshipUITests: XCTestCase {
     }
 
     @MainActor
-    private func simulateTransfer(in app: XCUIApplication, reply: Bool) {
+    private func simulateTransfer(in app: XCUIApplication, reply: Bool, capture: Bool = true) {
         let button = simulatedSendButton(in: app, reply: reply)
         reveal(button, in: app)
         button.tap()
@@ -348,10 +392,12 @@ final class FriendshipUITests: XCTestCase {
             ? "Симулятор расшифровал ответ и сверил его с заявкой. На другие устройства ответ не отправлялся."
             : "Симулятор собрал и расшифровал заявку. На другие устройства она не отправлялась."
         XCTAssertTrue(result.staticTexts.matching(NSPredicate(format: "label == %@", expected)).firstMatch.exists)
-        let picture = XCTAttachment(screenshot: app.screenshot())
-        picture.name = reply ? "friendship-simulated-reply" : "friendship-simulated-request"
-        picture.lifetime = .keepAlways
-        add(picture)
+        if capture {
+            let picture = XCTAttachment(screenshot: app.screenshot())
+            picture.name = reply ? "friendship-simulated-reply" : "friendship-simulated-request"
+            picture.lifetime = .keepAlways
+            add(picture)
+        }
         result.buttons["Понятно"].tap()
         XCTAssertFalse(result.exists)
     }
@@ -550,11 +596,13 @@ final class FriendshipUITests: XCTestCase {
         reveal(empty, in: app, towardTop: true)
         XCTAssertFalse(cancelRequest.exists)
         XCTAssertFalse(simulatedSendButton(in: app).exists)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label == %@", "Получить тестовый ответ")).firstMatch.exists)
         reveal(preview, in: app)
         preview.tap()
         openRequest()
         save.tap()
         XCTAssertTrue(pending.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label == %@", "Получить тестовый ответ")).firstMatch.exists)
 
         app.terminate(); app.launch()
         requireStatus("список прочитан", in: app)
